@@ -621,7 +621,8 @@
   try {
     let wasConnected = !!museCfg.connected;
     let lastMuseSig = museStateSig(museCfg);
-    browser.runtime.onMessage.addListener(m => {
+    browser.runtime.onMessage.addListener((m, sender) => {
+      if (!Tk.fromSelf(sender)) return; // 只接受本扩展后台/扩展页消息，挡网页/内容脚本伪造
       if (m?.event !== 'bam.muse.changed') return;
       const tab = document.getElementById('tab-settings');
       if (!tab || tab.hidden) return;
@@ -721,7 +722,7 @@
       const file = inp.files?.[0];
       if (!file) return;
       const metaVals = await form('上传发布云端更新包', [
-        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.3', placeholder: '1.6.9.3' },
+        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.4', placeholder: '1.6.9.4' },
         { label: '更新说明（可选）', type: 'text', value: '', placeholder: '简要说明更新内容' }
       ], '校验并上传', {
         text: `已选文件：${file.name}`,

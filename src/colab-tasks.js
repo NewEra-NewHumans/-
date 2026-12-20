@@ -25,8 +25,15 @@
     if (!s || /^已取消$|^工作流校验失败|^生成失败：|^生成超过|^生成完成但没有视频/.test(s)) return false;
     return /HTTP (?:502|503|504|52\d|530)|Cloudflare Tunnel error|Failed to fetch|NetworkError|Load failed|ERR_NETWORK|ECONNRESET|ETIMEDOUT|连不上|还没有 ComfyUI 地址|找不到这个任务|运行时可能重启|运行时已断开|运行时已自行关闭/i.test(s);
   };
-  const safeName = s => String(s || '任务').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[ .]+$/g, '').slice(0, 70) || '任务';
-  const folderOf = (f, fallback = '') => String(f || '').split(/[\\/]+/).map(x => x.replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/^\.+$/, '').replace(/[ .]+$/g, '').trim()).filter(Boolean).join('/') || fallback;
+  // I8/I9/I10：文件名/文件夹统一复用 flow-plan 清洗（..、绝对路径、Windows 保留名、深度/总长），本地兜底同等强度
+  const safeName = s => root.BAMFlowPlan?.safe ? root.BAMFlowPlan.safe(s, '任务')
+    : (String(s || '任务').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[ .]+|[ .]+$/g, '').replace(/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)/i, '_$1').slice(0, 60).replace(/[ .]+$/g, '') || '任务');
+  const folderOf = (f, fallback = '') => {
+    if (root.BAMFlowPlan?.folderOf) { const v = root.BAMFlowPlan.folderOf(f); return v === 'FlowVideos' && fallback !== 'FlowVideos' ? fallback : v; }
+    return String(f || '').split(/[\\/]+/).map(x => safeName(x)).filter(x => x && x !== '任务').slice(0, 4).join('/') || fallback;
+  };
+  const safeRelPath = rel => root.BAMFlowPlan?.safePath ? root.BAMFlowPlan.safePath(rel, 'Colab/video.mp4')
+    : String(rel || '').split(/[\\/]+/).filter(x => x && x !== '.' && x !== '..').slice(0, 6).map(x => safeName(x.replace(/\.mp4$/i, '')) + (/\.mp4$/i.test(x) ? '.mp4' : '')).join('/');
   const extOf = (name, type) => (/\.(png|jpe?g|webp)$/i.exec(name || '') || [, ({ 'image/jpeg': 'jpg', 'image/webp': 'webp' })[type] || 'png'])[1].toLowerCase();
   const extAudioOf = (name, type) => (/\.(wav|mp3|m4a|aac|ogg|flac)$/i.exec(name || '') || [, ({ 'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/ogg': 'ogg', 'audio/flac': 'flac' })[type] || 'wav'])[1].toLowerCase();
   const uuid = () => (root.crypto && crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
@@ -119,49 +126,7 @@
     const w = window.wrappedJSObject || window;
     w.eval("(() => { try { window.onbeforeunload = null; if (window.BeforeUnloadEvent && window.BeforeUnloadEvent.prototype) { window.BeforeUnloadEvent.prototype.preventDefault = function(){}; Object.defineProperty(window.BeforeUnloadEvent.prototype, 'returnValue', { configurable: true, get: function(){ return ''; }, set: function(){} }); } if (!window.__bamNoUnload) { window.__bamNoUnload = true; window.addEventListener('beforeunload', function(e){ e.stopImmediatePropagation(); }, true); } } catch (_) {} })()");
   } catch (_) {} return 'ok'; })()`;
-  const AUTO_CONFIRM_DIALOG = `(() => { try {
-    const roots = typeof document !== 'undefined' ? [document] : [];
-    const seenR = new Set(roots);
-    const walkShadow = rootNode => {
-      if (!rootNode || !rootNode.querySelectorAll) return;
-      for (const el of rootNode.querySelectorAll('*')) {
-        if (roots.length >= 200) break;
-        if (el.tagName && el.tagName.includes('-')) {
-          const sr = el.openOrClosedShadowRoot || el.shadowRoot;
-          if (sr && !seenR.has(sr)) { seenR.add(sr); roots.push(sr); walkShadow(sr); }
-        }
-      }
-    };
-    if (roots[0]) walkShadow(roots[0]);
-    const strictSel = '[dialogAction="ok"], [slot="primaryAction"] button, [slot="primaryAction"], md-filled-button[value="ok"], md-text-button[value="ok"], paper-button[dialog-confirm], button.confirm';
-    const pickBtn = container => {
-      if (!container || !container.querySelector) return null;
-      const strict = container.querySelector(strictSel);
-      if (strict) return strict;
-      for (const b of container.querySelectorAll('md-filled-button, md-text-button, mwc-button, paper-button, button')) {
-        const label = String(b.innerText || b.textContent || '').trim();
-        if (/cancel|close|without GPU|取消|关闭|關閉|不使用/i.test(label)) continue;
-        if (/^(ok|confirm|run anyway|continue|yes|确认|确定|仍然运行|照常執行|继续|是)$/i.test(label) || b.tagName === 'MD-FILLED-BUTTON') return b;
-      }
-      return null;
-    };
-    for (const r of roots) {
-      if (!r.querySelectorAll) continue;
-      for (const d of r.querySelectorAll('mwc-dialog[open],md-dialog[open],paper-dialog[opened],colab-dialog[open],dialog[open]')) {
-        const parts = [];
-        for (const node of [d, d.openOrClosedShadowRoot || d.shadowRoot, r !== document ? r.host : null]) {
-          if (!node) continue;
-          const t = String(node.innerText || node.textContent || '').trim();
-          if (t) parts.push(t);
-        }
-        const txt = [...new Set(parts)].join(' ').replace(/\\s+/g, ' ').trim();
-        if (/GPU|後端|后端|配額|配额|無法|无法|額度|额度|unable|quota|Cannot connect|without GPU|不使用 GPU|过多会话|過多工作階段|Too many sessions|Manage sessions|管理会话|Sign in|請登入|请登录/i.test(txt)) continue;
-        const dSr = d.openOrClosedShadowRoot || d.shadowRoot;
-        const btn = pickBtn(d) || pickBtn(dSr);
-        if (btn && typeof btn.click === 'function') { btn.click(); return 'clicked'; }
-      }
-    }
-  } catch (_) {} return 'none'; })()`;
+  // I1：已删除自动点击安全确认（Run anyway）的脚本——安全确认必须由用户手动点。
   const buildRunAll = cells => `(() => {
     ${SILENCE_UNLOAD};
     const w = window.wrappedJSObject, nb = w.colab.global.notebook;
@@ -178,6 +143,15 @@
     try {
       const src = ${JSON.stringify(cells || [])};
       const getCells = () => Array.from((nb.getCells && nb.getCells()) || nb.cells || []);
+      // I1：内置单元格之外还有非空代码单元格时停下不运行（runAll 会连带执行未知代码），提示用户手动处理
+      if (src.length && getCells().length) {
+        const codeOnly = getCells().filter(c => !c.getType || c.getType() === 'code');
+        const extra = codeOnly.slice(src.length).filter(c => {
+          const t = String((c.getText && c.getText()) || '').trim();
+          return t && !src.includes(t);
+        });
+        if (extra.length) return 'extra-cells:' + extra.length;
+      }
       if (src.length && getCells().length) {
         const codeCells = () => getCells().filter(c => !c.getType || c.getType() === 'code');
         let list = codeCells();
@@ -193,11 +167,11 @@
         }
       }
     } catch (_) {}
-    try { nb.confirmedCodeExecution = true; } catch (_) {}
+    // I1：不再预设 confirmedCodeExecution 绕过 Colab 安全确认；弹出 Run anyway 时由用户手动确认
     nb.runAll();
     try {
       if (w && typeof w.eval === 'function') {
-        w.eval("setTimeout(function(){try{var n=window.colab&&window.colab.global&&window.colab.global.notebook;if(!n)return;var k=n.kernel;if(k&&k.isConnected&&k.isConnected())return;if(n.isExecuting&&n.isExecuting())return;if(document.querySelector('mwc-dialog[open],md-dialog[open],paper-dialog[opened],colab-dialog[open],dialog[open]'))return;n.confirmedCodeExecution=true;n.runAll&&n.runAll();}catch(_){}},2500);");
+        w.eval("setTimeout(function(){try{var n=window.colab&&window.colab.global&&window.colab.global.notebook;if(!n)return;var k=n.kernel;if(k&&k.isConnected&&k.isConnected())return;if(n.isExecuting&&n.isExecuting())return;if(document.querySelector('mwc-dialog[open],md-dialog[open],paper-dialog[opened],colab-dialog[open],dialog[open]'))return;n.runAll&&n.runAll();}catch(_){}},2500);");
       }
     } catch (_) {}
     return 'ok';
@@ -501,14 +475,30 @@
       if (!o.ready) { if (tNow - bootAt > 120000) return failStart('笔记本两分钟没加载出来', o); return; }
       if (!session.ranAt && (o.url || (o.executing && !o.blank))) { session.ranAt = tNow; session.lastRunAttemptAt = tNow; session.step = '部署中'; log('info', 'Colab 已在运行（手动启动），直接接管'); await saveSession(); notify(); return; }
       if (!session.ranAt) {
-        await page(buildRunAll(W?.CELLS)); session.ranAt = tNow; session.lastRunAttemptAt = tNow; session.inTabReruns = 0; session.step = '部署中';
+        const r = await page(buildRunAll(W?.CELLS)).catch(() => '');
+        if (String(r).startsWith('extra-cells:')) {
+          // I1：有额外非空单元格，停下提示，不运行未知代码；用户清掉后下一轮检查会自动继续
+          const n = String(r).split(':')[1] || '?';
+          if (session.extraCellsWarned !== n) {
+            session.extraCellsWarned = n;
+            log('warn', `笔记本里有 ${n} 个内置代码之外的非空单元格，已停下不运行；请检查并清空/删除后再继续`);
+          }
+          session.step = `已停下：笔记本有 ${n} 个额外非空单元格，请检查后清空`;
+          await saveSession(); notify(); return;
+        }
+        session.ranAt = tNow; session.lastRunAttemptAt = tNow; session.inTabReruns = 0; session.step = '部署中';
         log('info', `已全部运行（账号 ${o.email || '未知'}）`); await saveSession(); notify(); return;
       }
       if (o.fail) return failStart(o.fail.replace(/^BAM_\w+\s*/, ''), o);
       if (o.trace && !o.url) return failStart('笔记本出错：' + o.trace, o);
-      // 若弹出「非 Google 编写 / 仍然运行 / 需要运行时」安全提示框，自动点击确认继续执行
-      if (o.dialog && /not authored by Google|并非由 Google|並非由 Google|Run anyway|仍然运行|照常執行|requires a runtime|需要运行时/i.test(o.dialog)) {
-        await page(AUTO_CONFIRM_DIALOG).catch(() => {});
+      // I1：「非 Google 编写 / Run anyway」是安全确认，停下提示用户去 Colab 标签手动确认，绝不自动点击
+      if (o.dialog && /not authored by Google|并非由 Google|並非由 Google|Run anyway|仍然运行|照常執行/i.test(o.dialog)) {
+        if (session.step !== '等待手动确认：请到 Colab 标签点「Run anyway / 仍然运行」') {
+          session.step = '等待手动确认：请到 Colab 标签点「Run anyway / 仍然运行」';
+          log('warn', 'Colab 弹出安全确认（非 Google 编写），已停下等待用户手动确认，不会自动点击');
+        }
+        await saveSession(); notify();
+        return;
       }
       if (o.dialog && !o.connected) {
         // 账号未登录或明确的配额/计算单元耗尽才需要人工干预
@@ -526,7 +516,12 @@
         if (tNow - lastAttempt >= G4_IDLE_RERUN_MS && reruns < MAX_IN_TAB_RERUNS) {
           session.inTabReruns = reruns + 1;
           session.lastRunAttemptAt = tNow;
-          await page(buildRunAll(W?.CELLS)).catch(() => {});
+          const rr = await page(buildRunAll(W?.CELLS)).catch(() => '');
+          if (String(rr).startsWith('extra-cells:')) {
+            session.step = '已停下：笔记本有额外非空单元格，请检查后清空';
+            log('warn', '重新触发时发现额外非空单元格，已停下不运行');
+            await saveSession(); notify(); return;
+          }
           log('info', `检测到 Colab 停留在未连接状态，已自动第 ${session.inTabReruns} 次重新触发运行`);
           session.step = `连接 G4 中（重试触发 ${session.inTabReruns}/${MAX_IN_TAB_RERUNS}）`;
           await saveSession(); notify();
@@ -785,7 +780,12 @@
             session.base = '';
             session.step = '复用现有 G4 重建公网隧道…';
             lastError = '';
-            await page(buildRunAll(W?.CELLS)).catch(() => {});
+            const rtr = await page(buildRunAll(W?.CELLS)).catch(() => '');
+            if (String(rtr).startsWith('extra-cells:')) {
+              session.step = '已停下：笔记本有额外非空单元格，请检查后清空';
+              log('warn', '重建隧道时发现额外非空单元格，已停下不运行');
+              await saveSession(); notify(); return;
+            }
             log('info', '原 G4 运行时内核仍在线，已保留热机器并原地重建隧道');
             await saveSession(); notify();
             return;
@@ -1098,7 +1098,7 @@
       if (typeof location !== 'object' || !/^moz-extension:/i.test(location.protocol || '')) return false;
       const helperBase = root.BAM_HELPER_ORIGIN || 'http://127.0.0.1:19773';
       const extOrig = (typeof api !== 'undefined' && api?.runtime?.getURL ? api.runtime.getURL('') : location.origin).replace(/\/+$/, '');
-      const u = helperBase + '/aria2?url=' + encodeURIComponent(t.outputUrl) + '&subpath=' + encodeURIComponent(t.filename || 'Colab/video.mp4') + '&ext=' + encodeURIComponent(extOrig);
+      const u = helperBase + '/aria2?url=' + encodeURIComponent(t.outputUrl) + '&subpath=' + encodeURIComponent(safeRelPath(t.filename || 'Colab/video.mp4')) + '&ext=' + encodeURIComponent(extOrig);
       const r = await fetch(u, { method: 'POST', signal: AbortSignal.timeout(5000) });
       if (!r.ok) return false;
       const start = await r.json();
@@ -1182,6 +1182,7 @@
           if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} blobUrls.delete(t.id); }
           return;
         }
+        t.filename = safeRelPath(t.filename); // I8：落盘前统一清洗
         t.downloadId = await api.downloads.download({ url: blobUrl || t.outputUrl, filename: t.filename, conflictAction: 'uniquify', saveAs: false });
         await save(t);
         await checkDownload(t);
@@ -1682,7 +1683,7 @@
       if (op === 'retry' || op === 'redownload') {
         if (!terminal(t) || active.has(t.id)) throw Error('任务还在处理');
         cancelledIds.delete(t.id);
-        if (op === 'redownload' && t.outputUrl && session?.base && t.outputUrl.startsWith(session.base)) { t.status = 'downloading'; t.error = ''; t.downloadId = await api.downloads.download({ url: t.outputUrl, filename: t.filename, conflictAction: 'uniquify', saveAs: false }); await save(t); return true; }
+        if (op === 'redownload' && t.outputUrl && session?.base && t.outputUrl.startsWith(session.base)) { t.status = 'downloading'; t.error = ''; t.filename = safeRelPath(t.filename); t.downloadId = await api.downloads.download({ url: t.outputUrl, filename: t.filename, conflictAction: 'uniquify', saveAs: false }); await save(t); return true; }
         for (const k of ['promptId', 'outputUrl', 'downloadId', 'file', 'submittedAt', 'seenAt', 'genMs', 'doneAt', 'times', 'genAt', 'dlAt', 'runtimeRetries']) delete t[k];
         if (session?.state === 'error' && !session.stopError) {
           const altAcc = deps.pickHealthyAccount?.(settings.account);

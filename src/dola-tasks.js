@@ -24,6 +24,187 @@
   const ACTIVE_STATES = new Set(['submitting', 'accepted', 'generating', 'downloading', 'unknown']);
   const GEN_ACTIVE_STATES = new Set(['submitting', 'accepted', 'generating', 'unknown']);
 
+  // 判断主机是否为本机/私网/内网/保留地址（I3/I4）：域名解析结果不在此列，靠 HTTPS+白名单/公网主机名防线。
+  function isPrivateOrLocalHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.home.arpa')) return true;
+    if (h.includes(':')) { // IPv6 字面量
+      let s = h;
+      const v4m = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+      if (v4m) {
+        const p = v4m[1].split('.').map(Number);
+        if (p.some(n => n > 255)) return true;
+        s = s.slice(0, -v4m[1].length) + ((p[0] << 8) | p[1]).toString(16) + ':' + ((p[2] << 8) | p[3]).toString(16);
+      }
+      const halves = s.split('::');
+      if (halves.length > 2) return true;
+      const left = halves[0] ? halves[0].split(':') : [];
+      const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+      if (halves.length === 1 && left.length !== 8) return true;
+      if (halves.length === 2 && left.length + right.length > 7) return true;
+      const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map(x => parseInt(x || '0', 16));
+      if (groups.length !== 8 || groups.some(n => !Number.isInteger(n) || n < 0 || n > 0xffff)) return true;
+      const a = groups[0], b = groups[1];
+      if (groups.every(n => n === 0)) return true; // ::
+      if (groups.slice(0, 7).every(n => n === 0) && groups[7] === 1) return true; // ::1
+      if ((a & 0xfe00) === 0xfc00) return true; // fc00::/7 唯一本地
+      if ((a & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地
+      if ((a & 0xff00) === 0xff00) return true; // ff00::/8 组播
+      if (a === 0x2001 && b === 0x0db8) return true; // 文档保留地址
+      if (groups.slice(0, 5).every(n => n === 0) && groups[5] === 0xffff) return true; // ::ffff:a.b.c.d 映射地址一律拒绝
+      if (a === 0x0064 && b === 0xff9b) return true; // NAT64 内嵌 IPv4，一律拒绝
+      return false;
+    }
+    if (!h.includes('.')) return true; // 单标签内网主机名（如 intranet、十进制 IP）
+    if (/^[0-9.]+$/.test(h)) { // IPv4 字面量（URL 解析器已把十六进制/八进制形式规范化为点分十进制）
+      const p = h.split('.');
+      if (p.length !== 4 || p.some(x => x === '' || Number(x) > 255)) return true;
+      const a = Number(p[0]), b = Number(p[1]), c = Number(p[2]);
+      return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+        (a === 203 && b === 0 && c === 113) || a >= 240; // 含 0.0.0.0、CGNAT、链路本地、基准测试/文档/保留段
+    }
+    return false;
+  }
+
+  // I4：Dola 输出视频 URL 校验。已知字节系 CDN 后缀（据 manifest 域名归纳：dola.com、bytevcloudapi.com、vodupload.com、tiktokcdf.com、tiktokcdn.com、byteimg.com）的 http 升级为 https；其余一律强制 https、拒绝私网/内网/本地地址与带用户信息/非 443 端口的地址。待确认：实际播放域名若新增未知 CDN，https 公网地址仍放行（以 https+拒私网为主防线，避免误伤正常下载），确认域名全集后再收紧为硬白名单。
+  function validateDolaVideoUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 16384 || /[\u0000-\u0020\u007f\\]/.test(s)) return '';
+    let u;
+    try { u = new URL(s); } catch (_) { return ''; }
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    const known = ['dola.com', 'bytevcloudapi.com', 'vodupload.com', 'tiktokcdf.com', 'tiktokcdn.com', 'byteimg.com'].some(x => host === x || host.endsWith('.' + x));
+    if (u.protocol === 'http:' && known) u.protocol = 'https:'; // 已知 CDN 的 http 地址升级为 https，不明来源的 http 直接拒绝
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || isPrivateOrLocalHost(host)) return '';
+    try { if (u.hostname.endsWith('.')) u.hostname = host; } catch (_) {} // 仅去掉尾点，避免改写 IPv6 主机名
+    return u.href;
+  }
+
+  // I21：二进制响应限长读取（视频字节）。Content-Length 预检 + reader 逐块累计，超限取消并报错；
+  // truncate=true 时只取前 maxBytes 并取消其余部分（校验文件头时用，避免整文件读入）。
+  async function readLimitedBytes(res, maxBytes, label, truncate = false) {
+    const cl = Number(res?.headers?.get?.('content-length'));
+    if (!truncate && Number.isFinite(cl) && cl > maxBytes) {
+      try { await res.body?.cancel?.(); } catch (_) {}
+      throw Error(`${label}响应过大：Content-Length ${cl} 超过 ${maxBytes} 字节上限，已取消读取`);
+    }
+    if (res?.body?.getReader) {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+          if (total + chunk.byteLength > maxBytes) {
+            if (truncate) {
+              chunks.push(chunk.subarray(0, maxBytes - total));
+              total = maxBytes;
+              try { await reader.cancel(); } catch (_) {}
+              break;
+            }
+            try { await reader.cancel(); } catch (_) {}
+            throw Error(`${label}响应过大：已读超过 ${maxBytes} 字节上限，已取消读取`);
+          }
+          chunks.push(chunk);
+          total += chunk.byteLength;
+        }
+      } finally { try { reader.releaseLock?.(); } catch (_) {} }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+      return out;
+    }
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      if (truncate) return buf.subarray(0, maxBytes);
+      throw Error(`${label}响应过大：超过 ${maxBytes} 字节上限，已拒绝`);
+    }
+    return buf;
+  }
+
+  // I8/I9/I10：下载文件名统一清洗。优先复用 BAMFlowPlan.safe/folderOf（主任务版已处理保留名/深度/总长），
+  // 未加载或旧版时本地兜底达到同等口径；无论来源如何，最终都再过一遍本地清洗，保证 ..、绝对路径、
+  // Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，带扩展名也算）、控制字符与长度都被处理。
+  const WINDOWS_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
+  function localSafeName(s, fallback = '未命名') {
+    let v = String(s == null ? '' : s).replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, '_').replace(/^[\s.]+|[\s.]+$/g, '');
+    if (WINDOWS_RESERVED_RE.test(v)) v = '_' + v;
+    v = v.slice(0, 60).replace(/[\s.]+$/g, '');
+    return v || fallback;
+  }
+  function safeName(s, fallback = '未命名') {
+    let v = '';
+    try { if (typeof root.BAMFlowPlan?.safe === 'function') v = String(root.BAMFlowPlan.safe(s, fallback) || ''); } catch (_) {}
+    return localSafeName(v || s, fallback);
+  }
+  // 把路径各段截到总长上限内：先截最长的段（文件名保留扩展名），每段至少留 8 个字符。
+  function capPathSegments(parts, maxTotal, preserveExt = false) {
+    const out = parts.slice();
+    const stemOf = (seg, isLast) => {
+      if (preserveExt && isLast) { const m = seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/); if (m) return m[1]; }
+      return seg;
+    };
+    while (out.join('/').length > maxTotal) {
+      let idx = -1, longest = 8;
+      out.forEach((seg, i) => { const n = stemOf(seg, i === out.length - 1).length; if (n > longest) { longest = n; idx = i; } });
+      if (idx < 0) break;
+      const cut = Math.min(out.join('/').length - maxTotal, longest - 8);
+      const seg = out[idx];
+      const m = preserveExt && idx === out.length - 1 ? seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/) : null;
+      out[idx] = m
+        ? seg.slice(0, m[1].length - cut).replace(/[\s.]+$/g, '') + m[2]
+        : seg.slice(0, seg.length - cut).replace(/[\s.]+$/g, '');
+      if (!out[idx]) out[idx] = '未命名';
+    }
+    return out;
+  }
+  function folderOf(f, fallback = '') {
+    const clean = input => String(input || '').split(/[\\/]+/).map(x => safeName(x, '')).filter(Boolean);
+    const raw = String(f || '').trim();
+    let parts = clean(raw);
+    if (parts.length) {
+      try {
+        if (typeof root.BAMFlowPlan?.folderOf === 'function') {
+          const viaPlan = clean(root.BAMFlowPlan.folderOf(raw));
+          if (viaPlan.length) parts = viaPlan;
+        }
+      } catch (_) {}
+    }
+    if (!parts.length && fallback) parts = clean(fallback);
+    // 文件夹最多 5 层、总长 ≤180，给文件名留出深度与长度（最终路径深度 ≤6、总长 ≤220）。
+    return capPathSegments(parts.slice(0, 5), 180).join('/');
+  }
+  // 落盘前最终校验/归一化：输出保证是相对路径（不以 / 或盘符开头、无 .. 段、深度 ≤6、总长 ≤220）。
+  // 绝对路径/UNC/盘符会被拆段清洗成相对路径，超深保留首尾目录，超长截断最长段（保留扩展名）。
+  function validateRelPath(p, fallback = 'Videos/未命名.mp4') {
+    const clean = input => String(input || '').split(/[\\/]+/).map((seg, i, arr) => {
+      if (i === arr.length - 1) {
+        const m = seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/);
+        if (m && m[1]) return safeName(m[1], '') + m[2];
+      }
+      return safeName(seg, '');
+    }).filter(Boolean);
+    let parts = clean(p);
+    if (!parts.length) parts = clean(fallback);
+    if (!parts.length) parts = ['Videos', '未命名.mp4'];
+    if (parts.length > 6) {
+      const file = parts[parts.length - 1];
+      const dirs = parts.slice(0, -1);
+      parts = [...dirs.slice(0, 2), ...dirs.slice(-3), file];
+    }
+    return capPathSegments(parts, 220, true).join('/');
+  }
+  // 数字字段（序号/版本等）拼文件名时先钳制为安全整数，防止注入路径或超长数字串。
+  function safeInt(v, min, max, fallback) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+  }
+
   function createDolaTasks({ api, db, engine, flowTasks, getRhActiveCount, cloudDeliver, log: rawLog }) {
     const meta = root.BAMPlatforms?.dola;
     const web = root.BAMDolaWeb.createTransport(api, (level, msg, extra) => log(level, msg, extra));
@@ -496,8 +677,9 @@
       };
     }
 
+    // I8/I9/I10：单段名称统一走 safeName（BAMFlowPlan 优先 + 本地兜底，含保留名/.. /长度处理）。
     function sanitizeSegmentPath(s) {
-      return String(s || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'Dola';
+      return safeName(s, 'Dola');
     }
 
     // ---- H.265 → H.264 自动转码（v107）----
@@ -509,15 +691,19 @@
         try {
           const r = await fetch(url, { cache: 'no-store', ...opt });
           if (!r.ok) throw Error('HTTP ' + r.status);
-          const u8 = new Uint8Array(await r.arrayBuffer());
+          // I21：视频字节整段读入也要有上限（1GB，远超正常生成视频），Content-Length 预检+流式累计。
+          const u8 = await readLimitedBytes(r, 1024 * 1024 * 1024, label);
           if (u8.length < 1000) throw Error('内容为空');
           return u8;
         } catch (e) { errs.push(`${label}：${String(e && e.message || e).slice(0, 80)}`); return null; }
       };
       const helperBase = root.BAM_HELPER_ORIGIN || 'http://127.0.0.1:19773';
       const extOrig = (typeof api !== 'undefined' && api?.runtime?.getURL ? api.runtime.getURL('') : (typeof location === 'object' ? location.origin : '')).replace(/\/+$/, '');
+      // 本机 helper（127.0.0.1）是用户本机服务、既有设计，不套用公网 URL 校验；远程原视频地址必须过 I4 校验。
       let u8 = task.filePath ? await tryGet('读本机文件', `${helperBase}/video?path=${encodeURIComponent(task.filePath)}&ext=${encodeURIComponent(extOrig)}`) : null;
-      if (!u8 && videoUrl) u8 = await tryGet('重新拉取原视频', videoUrl, { credentials: 'omit', referrerPolicy: 'no-referrer' });
+      const safeVideoUrl = videoUrl ? validateDolaVideoUrl(videoUrl) : '';
+      if (!u8 && videoUrl && !safeVideoUrl) errs.push('重新拉取原视频：地址非 HTTPS 或指向内网，已拒绝');
+      if (!u8 && safeVideoUrl) u8 = await tryGet('重新拉取原视频', safeVideoUrl, { credentials: 'omit', referrerPolicy: 'no-referrer' });
       if (!u8) throw Error(errs.join('；') || '没有可读的视频');
       return u8;
     }
@@ -553,6 +739,7 @@
           const i = parts.lastIndexOf(top);
           rel = i >= 0 ? parts.slice(i).join('/') : `${folder}/${base}`;
         }
+        rel = validateRelPath(rel, `DolaVideos/${safeName(String(base).replace(/\.mp4$/i, ''), '视频')}.mp4`); // I8/I9/I10：写回前再校验相对路径
         const url = URL.createObjectURL(new Blob([out], { type: 'video/mp4' }));
         try {
           const id2 = await api.downloads.download({ url, filename: rel, conflictAction: 'overwrite', saveAs: false });
@@ -609,6 +796,12 @@
       if (!videoUrl) {
         throw Object.assign(Error('缺少 Dola 视频原生下载地址'), { code: 'upstream_failed' });
       }
+      // I4：下载/云交付前强制校验输出 URL（https+拒私网，已知 CDN 的 http 升级为 https），不通过不落盘不外发。
+      videoUrl = validateDolaVideoUrl(videoUrl);
+      if (!videoUrl) {
+        throw Object.assign(Error('Dola 视频地址不安全（非 HTTPS 或指向内网/本地地址），已拒绝下载'), { code: 'upstream_failed' });
+      }
+      task.videoUrl = videoUrl;
       if (isTaskCancelled(task)) return;
 
       stats.downloadAttempts++;
@@ -616,13 +809,17 @@
 
       const globalSettings = await db.get('settings').catch(() => null);
       const customFolder = String(globalSettings?.dolaFolder || '').trim();
-      const folder = customFolder ? sanitizeSegmentPath(customFolder) + '/' : '';
-      const batchPart = task.batchName ? sanitizeSegmentPath(task.batchName) + '/' : '';
-      const baseName = sanitizeSegmentPath(task.productName || task.title || ('dola_' + task.id));
-      const segSuffix = task.segIndex ? `-${task.segIndex}` : '';
-      const verSuffix = task.version > 1 ? `_v${task.version}` : '';
-      const taskDir = batchPart || `${baseName}/`;
-      const relPath = `${folder}${taskDir}${baseName}${segSuffix}${verSuffix}.mp4`;
+      // I8/I9/I10：文件夹走 folderOf（可嵌套、限深/限长），批次/成品名走 safeName，序号/版本先钳制为安全整数，
+      // 最终相对路径再过 validateRelPath（相对路径、无 ..、深度 ≤6、总长 ≤220）。
+      const folder = customFolder ? folderOf(customFolder, '') : '';
+      const batchPart = task.batchName ? safeName(task.batchName, 'Dola批次') : '';
+      const baseName = safeName(task.productName || task.title || ('dola_' + task.id), 'Dola任务');
+      const segIndex = safeInt(task.segIndex, 0, 9999, 0);
+      const segSuffix = segIndex > 0 ? `-${segIndex}` : '';
+      const version = safeInt(task.version, 1, 9999, 1);
+      const verSuffix = version > 1 ? `_v${version}` : '';
+      const taskDir = batchPart || baseName;
+      const relPath = validateRelPath(`${folder ? folder + '/' : ''}${taskDir}/${baseName}${segSuffix}${verSuffix}.mp4`);
 
       if (task.deliveryMode === 'cloud' && typeof cloudDeliver === 'function') {
         task.note = '正在云端直传网盘/云端 AI…';
@@ -685,20 +882,19 @@
         const cr = String(res.headers?.get?.('content-range') || '');
         const totalMatch = /\/(\d+)$/.exec(cr);
         const totalBytes = totalMatch ? Number(totalMatch[1]) : (Number(fallbackSize) || 0);
-        const rawBuf = await res.arrayBuffer();
-        const headSlice = rawBuf.byteLength > 65536 ? rawBuf.slice(0, 65536) : rawBuf;
-        const info = root.BAMDolaWeb.parseMp4Boxes(new Uint8Array(headSlice), {
-          partial: res.status === 206 || rawBuf.byteLength > 65536,
-          totalBytes: totalBytes || rawBuf.byteLength
+        // I21：只取前 64KB 校验文件头，服务器忽略 Range 返回整文件时流式截断并取消，不整段读入。
+        const headSlice = await readLimitedBytes(res, 65536, '校验本机视频', true);
+        const info = root.BAMDolaWeb.parseMp4Boxes(headSlice, {
+          partial: res.status === 206 || totalBytes > headSlice.byteLength,
+          totalBytes: totalBytes || headSlice.byteLength
         });
         if (!info.valid && info.mdatEndOffset > 0 && totalBytes > info.mdatEndOffset) {
           const tailStart = info.mdatEndOffset;
           const tailEnd = Math.min(totalBytes - 1, tailStart + 65535);
           const tailRes = await fetch(localUrl, { headers: { Range: `bytes=${tailStart}-${tailEnd}` } }).catch(() => null);
           if (tailRes && (tailRes.ok || tailRes.status === 206)) {
-            const tailRaw = await tailRes.arrayBuffer();
-            const tailSlice = tailRaw.byteLength > 65536 ? tailRaw.slice(0, 65536) : tailRaw;
-            const tailInfo = root.BAMDolaWeb.parseMp4Boxes(new Uint8Array(tailSlice), { partial: true, totalBytes });
+            const tailSlice = await readLimitedBytes(tailRes, 65536, '校验本机视频尾部', true); // I21：同上限流式截断
+            const tailInfo = root.BAMDolaWeb.parseMp4Boxes(tailSlice, { partial: true, totalBytes });
             if (tailInfo.durationSec > 0 || tailInfo.hasVideo || tailInfo.hasAudio) {
               return {
                 ...tailInfo,
@@ -2283,5 +2479,5 @@
     };
   }
 
-  root.BAMDolaTasks = { FAILURE_LABELS, createDolaTasks };
+  root.BAMDolaTasks = { FAILURE_LABELS, createDolaTasks, securityHelpers: { validateDolaVideoUrl, isPrivateOrLocalHost, safeName, folderOf, validateRelPath, safeInt, readLimitedBytes } };
 })(globalThis);

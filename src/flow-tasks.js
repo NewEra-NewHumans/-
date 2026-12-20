@@ -1377,11 +1377,21 @@ function createFlowTasks(api, runner, deps = {}) {
     return n;
   }
 
+  // 安全（I17）：账号/CK 导入上限，与 backup.js 口径一致（文本 64MiB、账号 2000 个、每账号 cookie 2000 条、总计 20 万条）。
+  // 正常导入账号以百计，上限取数倍余量不误杀大户；超限在任何写入前整单拒绝，挡恶意/损坏文件撑爆容器与 cookie 库。
+  const IMPORT_LIMITS = { textChars: 64 * 1024 * 1024, accounts: 2000, cookiesPerAccount: 2000, cookiesTotal: 200000 };
+  function assertImportText(text, what) {
+    if (String(text || '').length > IMPORT_LIMITS.textChars) throw Error(`${what}文件过大：超过 64MiB 上限，已拒绝导入`);
+  }
+
   async function importAccountsAndContainers(msg) {
+    assertImportText(msg.text, '账号导入');
     if (!root.BAMFlowLogin) throw Error('自动登录模块未加载');
     if (isVaultLocked()) throw Error('已锁定：请先在控制台输入主密码解锁密码库');
     const kp = kpVault();
     if (kp && kp.isUnlocked?.()) {
+      const lineCount = String(msg.text || '').split(/\r?\n/).filter(l => l.trim()).length;
+      if (lineCount > IMPORT_LIMITS.accounts) throw Error(`账号导入条数过多：${lineCount} 行超过 ${IMPORT_LIMITS.accounts} 条上限，已拒绝导入（请分批导入）`);
       const r = await kp.dispatch({
         op: 'batchImportText',
         text: msg.text || '',
@@ -1399,6 +1409,7 @@ function createFlowTasks(api, runner, deps = {}) {
     }
     const items = root.BAMFlowLogin.parseAccountLines(msg.text || '');
     if (!items.length) throw Error('未解析到有效账号（格式：邮箱----密码----2FA密钥）');
+    if (items.length > IMPORT_LIMITS.accounts) throw Error(`账号导入条数过多：${items.length} 条超过 ${IMPORT_LIMITS.accounts} 条上限，已拒绝导入（请分批导入）`);
     const prefix = String(msg.prefix || '').trim();
     const cs = await api.contextualIdentities.query({});
     const usedNames = new Set(cs.map(c => c.name));
@@ -1474,9 +1485,18 @@ function createFlowTasks(api, runner, deps = {}) {
   }
   // Accepts our own file ({format:'bam-ck', accounts:[{name,email,cookies}]}), or a bare list of such entries.
   function parseCkFile(text) {
+    assertImportText(text, 'CK 导入');
     let data; try { data = JSON.parse(String(text || '').replace(/^﻿/, '')); } catch (_) { throw Error('CK 文件不是有效的 JSON'); }
     const list = Array.isArray(data) ? data : Array.isArray(data && data.accounts) ? data.accounts : null;
     if (!list || !list.length) throw Error('CK 文件里没有账号');
+    if (list.length > IMPORT_LIMITS.accounts) throw Error(`CK 导入账号过多：${list.length} 个超过 ${IMPORT_LIMITS.accounts} 个上限，已拒绝导入（请分批导入）`);
+    let ckTotal = 0;
+    for (const x of list) {
+      const n = x && Array.isArray(x.cookies) ? x.cookies.length : 0;
+      if (n > IMPORT_LIMITS.cookiesPerAccount) throw Error(`CK 导入单账号 cookie 过多：${n} 条超过 ${IMPORT_LIMITS.cookiesPerAccount} 条上限，已拒绝导入`);
+      ckTotal += n;
+      if (ckTotal > IMPORT_LIMITS.cookiesTotal) throw Error(`CK 导入 cookie 总数过多：超过 ${IMPORT_LIMITS.cookiesTotal} 条上限，已拒绝导入`);
+    }
     if (list.every(x => x && typeof x.name === 'string' && 'value' in x && !Array.isArray(x.cookies))) throw Error('这是单个账号的 Cookie 列表，里面没有账号名/邮箱，不知道导给哪个账号；请用本软件导出的 CK 文件');
     return list.filter(x => x && Array.isArray(x.cookies) && x.cookies.length && (x.email || x.name));
   }

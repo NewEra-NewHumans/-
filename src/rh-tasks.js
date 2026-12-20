@@ -6,8 +6,177 @@
   const terminal = t => ['done', 'failed'].includes(t.status);
   const remoteId = v => typeof v === 'string' && /^\d+$/.test(v) ? v : typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '';
   const rows = d => Array.isArray(d) ? d : Array.isArray(d?.records) ? d.records : [];
-  const folderOf = (f, fallback = '') => String(f || '').split(/[\\/]+/).map(x => x.replace(/[<>:"|?*\x00-\x1f]/g, '_').replace(/^\.+$/, '').replace(/[ .]+$/g, '').trim()).filter(Boolean).join('/') || fallback;
-  const safeName = s => String(s || '任务').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[ .]+$/g, '').slice(0, 70) || '任务';
+  // 判断主机是否为本机/私网/内网/保留地址（I3/I4）：域名解析结果不在此列，靠 HTTPS+白名单/公网主机名防线。
+  function isPrivateOrLocalHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.home.arpa')) return true;
+    if (h.includes(':')) { // IPv6 字面量
+      let s = h;
+      const v4m = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+      if (v4m) {
+        const p = v4m[1].split('.').map(Number);
+        if (p.some(n => n > 255)) return true;
+        s = s.slice(0, -v4m[1].length) + ((p[0] << 8) | p[1]).toString(16) + ':' + ((p[2] << 8) | p[3]).toString(16);
+      }
+      const halves = s.split('::');
+      if (halves.length > 2) return true;
+      const left = halves[0] ? halves[0].split(':') : [];
+      const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+      if (halves.length === 1 && left.length !== 8) return true;
+      if (halves.length === 2 && left.length + right.length > 7) return true;
+      const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map(x => parseInt(x || '0', 16));
+      if (groups.length !== 8 || groups.some(n => !Number.isInteger(n) || n < 0 || n > 0xffff)) return true;
+      const a = groups[0], b = groups[1];
+      if (groups.every(n => n === 0)) return true; // ::
+      if (groups.slice(0, 7).every(n => n === 0) && groups[7] === 1) return true; // ::1
+      if ((a & 0xfe00) === 0xfc00) return true; // fc00::/7 唯一本地
+      if ((a & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地
+      if ((a & 0xff00) === 0xff00) return true; // ff00::/8 组播
+      if (a === 0x2001 && b === 0x0db8) return true; // 文档保留地址
+      if (groups.slice(0, 5).every(n => n === 0) && groups[5] === 0xffff) return true; // ::ffff:a.b.c.d 映射地址一律拒绝
+      if (a === 0x0064 && b === 0xff9b) return true; // NAT64 内嵌 IPv4，一律拒绝
+      return false;
+    }
+    if (!h.includes('.')) return true; // 单标签内网主机名（如 intranet、十进制 IP）
+    if (/^[0-9.]+$/.test(h)) { // IPv4 字面量（URL 解析器已把十六进制/八进制形式规范化为点分十进制）
+      const p = h.split('.');
+      if (p.length !== 4 || p.some(x => x === '' || Number(x) > 255)) return true;
+      const a = Number(p[0]), b = Number(p[1]), c = Number(p[2]);
+      return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+        (a === 203 && b === 0 && c === 113) || a >= 240; // 含 0.0.0.0、CGNAT、链路本地、基准测试/文档/保留段
+    }
+    return false;
+  }
+
+  // I4：RunningHub 输出视频 URL 校验。代码里只有 www.runninghub.ai 一个已知域名，实际文件 CDN 后缀待确认，故以 https+拒私网/内网/本地地址为主防线（runninghub.ai 的 http 升级为 https，其余 http 拒绝），并拒绝带用户信息/非 443 端口的地址；确认 CDN 域名全集后再收紧为硬白名单，避免误伤正常下载。
+  function validateRhOutputUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 16384 || /[\u0000-\u0020\u007f\\]/.test(s)) return '';
+    let u;
+    try { u = new URL(s); } catch (_) { return ''; }
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    const known = ['runninghub.ai'].some(x => host === x || host.endsWith('.' + x));
+    if (u.protocol === 'http:' && known) u.protocol = 'https:'; // 已知 CDN 的 http 地址升级为 https，不明来源的 http 直接拒绝
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || isPrivateOrLocalHost(host)) return '';
+    try { if (u.hostname.endsWith('.')) u.hostname = host; } catch (_) {} // 仅去掉尾点，避免改写 IPv6 主机名
+    return u.href;
+  }
+
+  // I21：响应体限长读取。先看 Content-Length 预检，再用 reader 逐块累计，超限立即取消并报错；
+  // JSON/文本类上限调用方传入（常规 20MB，足够容纳大 JSON/SSE，又能挡住无限大响应吃光内存）。
+  async function readLimitedText(res, maxBytes, label) {
+    const cl = Number(res?.headers?.get?.('content-length'));
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try { await res.body?.cancel?.(); } catch (_) {}
+      throw Error(`${label}响应过大：Content-Length ${cl} 超过 ${maxBytes} 字节上限，已取消读取`);
+    }
+    if (res?.body?.getReader) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let total = 0, text = '';
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+          total += chunk.byteLength;
+          if (total > maxBytes) {
+            try { await reader.cancel(); } catch (_) {}
+            throw Error(`${label}响应过大：已读超过 ${maxBytes} 字节上限，已取消读取`);
+          }
+          text += decoder.decode(chunk, { stream: true });
+        }
+      } finally { try { reader.releaseLock?.(); } catch (_) {} }
+      return text + decoder.decode();
+    }
+    const text = typeof res?.text === 'function' ? await res.text() : '';
+    if (new TextEncoder().encode(text).length > maxBytes) throw Error(`${label}响应过大：超过 ${maxBytes} 字节上限，已拒绝`);
+    return text;
+  }
+  async function readLimitedJson(res, maxBytes, label) {
+    return JSON.parse(await readLimitedText(res, maxBytes, label));
+  }
+
+  // I8/I9/I10：下载文件名统一清洗。优先复用 BAMFlowPlan.safe/folderOf（主任务版已处理保留名/深度/总长），
+  // 未加载或旧版时本地兜底达到同等口径；无论来源如何，最终都再过一遍本地清洗，保证 ..、绝对路径、
+  // Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，带扩展名也算）、控制字符与长度都被处理。
+  const WINDOWS_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i;
+  function localSafeName(s, fallback = '未命名') {
+    let v = String(s == null ? '' : s).replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, '_').replace(/^[\s.]+|[\s.]+$/g, '');
+    if (WINDOWS_RESERVED_RE.test(v)) v = '_' + v;
+    v = v.slice(0, 60).replace(/[\s.]+$/g, '');
+    return v || fallback;
+  }
+  function safeName(s, fallback = '未命名') {
+    let v = '';
+    try { if (typeof root.BAMFlowPlan?.safe === 'function') v = String(root.BAMFlowPlan.safe(s, fallback) || ''); } catch (_) {}
+    return localSafeName(v || s, fallback);
+  }
+  // 把路径各段截到总长上限内：先截最长的段（文件名保留扩展名），每段至少留 8 个字符。
+  function capPathSegments(parts, maxTotal, preserveExt = false) {
+    const out = parts.slice();
+    const stemOf = (seg, isLast) => {
+      if (preserveExt && isLast) { const m = seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/); if (m) return m[1]; }
+      return seg;
+    };
+    while (out.join('/').length > maxTotal) {
+      let idx = -1, longest = 8;
+      out.forEach((seg, i) => { const n = stemOf(seg, i === out.length - 1).length; if (n > longest) { longest = n; idx = i; } });
+      if (idx < 0) break;
+      const cut = Math.min(out.join('/').length - maxTotal, longest - 8);
+      const seg = out[idx];
+      const m = preserveExt && idx === out.length - 1 ? seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/) : null;
+      out[idx] = m
+        ? seg.slice(0, m[1].length - cut).replace(/[\s.]+$/g, '') + m[2]
+        : seg.slice(0, seg.length - cut).replace(/[\s.]+$/g, '');
+      if (!out[idx]) out[idx] = '未命名';
+    }
+    return out;
+  }
+  function folderOf(f, fallback = '') {
+    const clean = input => String(input || '').split(/[\\/]+/).map(x => safeName(x, '')).filter(Boolean);
+    const raw = String(f || '').trim();
+    let parts = clean(raw);
+    if (parts.length) {
+      try {
+        if (typeof root.BAMFlowPlan?.folderOf === 'function') {
+          const viaPlan = clean(root.BAMFlowPlan.folderOf(raw));
+          if (viaPlan.length) parts = viaPlan;
+        }
+      } catch (_) {}
+    }
+    if (!parts.length && fallback) parts = clean(fallback);
+    // 文件夹最多 5 层、总长 ≤180，给文件名留出深度与长度（最终路径深度 ≤6、总长 ≤220）。
+    return capPathSegments(parts.slice(0, 5), 180).join('/');
+  }
+  // 落盘前最终校验/归一化：输出保证是相对路径（不以 / 或盘符开头、无 .. 段、深度 ≤6、总长 ≤220）。
+  // 绝对路径/UNC/盘符会被拆段清洗成相对路径，超深保留首尾目录，超长截断最长段（保留扩展名）。
+  function validateRelPath(p, fallback = 'Videos/未命名.mp4') {
+    const clean = input => String(input || '').split(/[\\/]+/).map((seg, i, arr) => {
+      if (i === arr.length - 1) {
+        const m = seg.match(/^(.*?)(\.[A-Za-z0-9]{1,10})$/);
+        if (m && m[1]) return safeName(m[1], '') + m[2];
+      }
+      return safeName(seg, '');
+    }).filter(Boolean);
+    let parts = clean(p);
+    if (!parts.length) parts = clean(fallback);
+    if (!parts.length) parts = ['Videos', '未命名.mp4'];
+    if (parts.length > 6) {
+      const file = parts[parts.length - 1];
+      const dirs = parts.slice(0, -1);
+      parts = [...dirs.slice(0, 2), ...dirs.slice(-3), file];
+    }
+    return capPathSegments(parts, 220, true).join('/');
+  }
+  // 数字字段（序号/版本等）拼文件名时先钳制为安全整数，防止注入路径或超长数字串。
+  function safeInt(v, min, max, fallback) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+  }
   async function base64(blob) {
     const bytes = new Uint8Array(await blob.arrayBuffer()); let text = '';
     for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
@@ -89,7 +258,7 @@
           signal: ac.signal, body
         });
         if (res.ok) {
-          result = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
+          result = await readLimitedJson(res, 20 * 1024 * 1024, 'Gemini 优化'); // I21：JSON 响应上限 20MB，流式累计超限取消
         }
       } catch (err) {
         clearTimeout(reqTimer);
@@ -105,6 +274,7 @@
       }
 
       if (!res.ok) {
+        try { res.body?.cancel?.()?.catch?.(() => {}); } catch (_) {} // I21：错误响应不读体，直接取消释放连接
         const retryAfter = res.headers?.get?.('retry-after');
         await gemini.reportFailure?.(picked.id, res.status, retryAfter, model);
         lastErr = Error(`Gemini 优化失败（HTTP ${res.status} · ${model}），未提交视频`);
@@ -492,11 +662,12 @@
       }
       if (!t.genMs && t.startedAt) t.genMs = Date.now() - t.startedAt; // 远端生成用时（提交成功 → 生成完成）
       const rawUrl = hit.fileUrl || hit.file_url || (Array.isArray(hit.fileList) && hit.fileList[0]?.fileUrl) || '';
-      const url = typeof rawUrl === 'string' ? rawUrl : '';
-      if (!/^https?:\/\//i.test(url)) {
+      // I4：输出 URL 过校验（https+拒私网，runninghub.ai 的 http 升级）才进入下载/云交付；不安全地址不落盘不外发。
+      const url = typeof rawUrl === 'string' ? validateRhOutputUrl(rawUrl) : '';
+      if (!url) {
         if (elapsed >= maxRunMs) { await failMissingOrTimeout(); return; }
         t.status = 'running';
-        t.stage = '生成完成，等待下载地址';
+        t.stage = rawUrl ? '生成完成，下载地址不安全（非 HTTPS/内网已拒绝），等待平台更新' : '生成完成，等待下载地址';
         await save(t);
         return;
       }
@@ -510,6 +681,15 @@
     }
     async function download(t) {
       if (isDead(t.id)) return;
+      // I8/I9/I10：老任务/外部写入的 filename 落盘前再归一化（相对路径、无 ..、深度 ≤6、总长 ≤220）。
+      const safeFilename = validateRelPath(t.filename, `RunningHub/${safeName(t.productName || 'RunningHub', 'RunningHub')}_${safeName(t.id, '任务')}.mp4`);
+      if (safeFilename !== t.filename) { t.filename = safeFilename; await save(t); if (isDead(t.id)) return; }
+      // I4：新下载/云交付前再校验输出 URL；已有 downloadId 的只查询下载状态，不重复校验。
+      if (t.downloadId == null) {
+        const safeUrl = validateRhOutputUrl(t.outputUrl);
+        if (!safeUrl) throw Error('RunningHub 视频地址不安全（非 HTTPS 或指向内网/本地地址），已拒绝下载');
+        t.outputUrl = safeUrl;
+      }
       if (t.deliveryMode === 'cloud' && typeof deps.cloudDeliver === 'function' && t.outputUrl && t.downloadId == null) {
         t.stage = '云端直传网盘/云端 AI…'; await save(t);
         try {
@@ -751,7 +931,7 @@
                 remoteOwned: !!(b.remoteOwned ?? msg.remoteOwned), deliveryMode: b.deliveryMode || msg.deliveryMode || '',
                 batchId: 'rh-' + b.id, batchName: base,
                 productId: 'rh-' + b.id, productName: name, productNo: 0, segNo: i + 1, copy: 1, seq: at + i, createdAt: at, updatedAt: at,
-                imageId: 'rh-media:' + sid, imageName: assets[0].name, status: 'queued', stage: '等待账号', filename: `${folderOf(msg.folder, safeName(base))}/${safeName(name)}_${sid}.mp4` };
+                imageId: 'rh-media:' + sid, imageName: assets[0].name, status: 'queued', stage: '等待账号', filename: validateRelPath(`${folderOf(msg.folder, safeName(base))}/${safeName(name)}_${sid}.mp4`) }; // I8/I9/I10：落盘路径限深/限长
               existing.set(sid, t); list.push(t); fresh.push(t);
             }
             continue;
@@ -778,7 +958,7 @@
           const t = { id, platform: 'runninghub', module: b.module, draft: d, assets, ...(audioAsset ? { audioAsset } : {}), originalPrompt: d.prompt, prompt: d.prompt,
             remoteOwned: !!(b.remoteOwned ?? msg.remoteOwned), deliveryMode: b.deliveryMode || msg.deliveryMode || '',
             productId: id, productName: name, productNo: 0, segNo: 1, copy: 1, seq: at, createdAt: at, updatedAt: at,
-            imageId: 'rh-media:' + id, imageName: assets[0].name, status: 'queued', stage: '等待账号', filename: `${folderOf(msg.folder, safeName(name))}/${safeName(name)}_${id}.mp4` };
+            imageId: 'rh-media:' + id, imageName: assets[0].name, status: 'queued', stage: '等待账号', filename: validateRelPath(`${folderOf(msg.folder, safeName(name))}/${safeName(name)}_${id}.mp4`) }; // I8/I9/I10：落盘路径限深/限长
           existing.set(id, t); list.push(t); fresh.push(t);
         }
         // Atomic batch write: lost UI reply can safely repeat with the same stable IDs.
@@ -986,5 +1166,5 @@
       ready: loaded
     };
   }
-  root.BAMRhTasks = { createTasks, validate, remoteId, rows, optimize, optimizeMv, enforceMvLipSync };
+  root.BAMRhTasks = { createTasks, validate, remoteId, rows, optimize, optimizeMv, enforceMvLipSync, securityHelpers: { validateRhOutputUrl, isPrivateOrLocalHost, safeName, folderOf, validateRelPath, safeInt, readLimitedText } };
 })(globalThis);

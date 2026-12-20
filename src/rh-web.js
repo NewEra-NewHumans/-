@@ -94,11 +94,9 @@
     // 与 RunningHub 前端拦截器保持一致：优先取最新 Cookie 中的 Rh-Accesstoken，避免跨标签重新登录后读到旧 localStorage
     const readAuthKey = k => localStorage.getItem(k) || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(k) : '') || ck(k);
     let tok = ck('Rh-Accesstoken') || localStorage.getItem('Rh-Accesstoken') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('Rh-Accesstoken') : '') || '';
-    if (tok && localStorage.getItem('Rh-Accesstoken') !== tok) { try { localStorage.setItem('Rh-Accesstoken', tok); } catch (_) {} }
-    for (const k of ['Rh-Comfy-Auth', 'Rh-Identify']) {
-      const cv = ck(k) || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(k) : '');
-      if (!localStorage.getItem(k) && cv) { try { localStorage.setItem(k, cv); } catch (_) {} }
-    }
+    // 安全（C16）：令牌只读不写（同 rh-keys.js）。站点自己维护 Cookie/localStorage 里的登录态，
+    // 我们把 Cookie 里的 Rh-Accesstoken / Rh-Comfy-Auth / Rh-Identify 再复制进 localStorage，
+    // 只是多一份可被页面任意脚本读取的明文暴露；本流程请求都用内存里的 tok 发 Bearer 头，不依赖它。故移除全部令牌 setItem 复制。
     const teamId = localStorage.getItem('currentTeamId');
     const teamHdr = (teamId && teamId !== '0' && teamId !== 'null') ? { 'X-Team-Id': teamId } : {};
     // Diagnostics only: which login items exist (yes/no), never their values.
@@ -106,15 +104,50 @@
     if (!tok && arg.action !== 'detail') return { error: 'RunningHub 未登录，请在这个账号的网页中登录', code: 412, rejected: true, env };
     const realm = window.wrappedJSObject || window;
     const F = realm.fetch.bind(realm);
+    // I21：响应体限长读取。先看 Content-Length 预检，再用 reader 逐块累计，超限立即取消并报错；
+    // JSON/文本类上限调用方传入（常规 20MB，足够容纳大 JSON/SSE，又能挡住无限大响应吃光内存）。
+    async function readLimitedText(res, maxBytes, label) {
+      const cl = Number(res?.headers?.get?.('content-length'));
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        try { await res.body?.cancel?.(); } catch (_) {}
+        throw Error(`${label}响应过大：Content-Length ${cl} 超过 ${maxBytes} 字节上限，已取消读取`);
+      }
+      if (res?.body?.getReader) {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let total = 0, text = '';
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+            total += chunk.byteLength;
+            if (total > maxBytes) {
+              try { await reader.cancel(); } catch (_) {}
+              throw Error(`${label}响应过大：已读超过 ${maxBytes} 字节上限，已取消读取`);
+            }
+            text += decoder.decode(chunk, { stream: true });
+          }
+        } finally { try { reader.releaseLock?.(); } catch (_) {} }
+        return text + decoder.decode();
+      }
+      const text = typeof res?.text === 'function' ? await res.text() : '';
+      if (new TextEncoder().encode(text).length > maxBytes) throw Error(`${label}响应过大：超过 ${maxBytes} 字节上限，已拒绝`);
+      return text;
+    }
+    async function readLimitedJson(res, maxBytes, label) {
+      return JSON.parse(await readLimitedText(res, maxBytes, label));
+    }
     async function tryRefreshToken() {
       const ref = ck('Rh-Refreshtoken') || localStorage.getItem('Rh-Refreshtoken');
       if (!ref) return '';
       try {
         const o = { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ref, client: 'WEB', 'X-RH-Lang': 'zh-CN', 'User-Language': 'zh_CN' }, body: '{}', credentials: 'include' };
         const r = await F('/uc/token/refresh', typeof cloneInto === 'function' ? cloneInto(o, realm) : o);
-        const j = await r.json().catch(() => null);
+        const j = await readLimitedJson(r, 20 * 1024 * 1024, 'RunningHub 刷新登录').catch(() => null); // I21：JSON 上限 20MB
         const nt = j && Number(j.code) === 0 && (j.data?.access_token || j.data?.accessToken || (typeof j.data === 'string' ? j.data : ''));
-        if (nt) { try { localStorage.setItem('Rh-Accesstoken', nt); } catch (_) {} return nt; }
+        // 安全（C16）：刷新出的新令牌只放内存用完即弃，不写 localStorage；残留的旧令牌顺手清掉，免得站点界面误用过期令牌。
+        if (nt) { try { if (localStorage.getItem('Rh-Accesstoken') && localStorage.getItem('Rh-Accesstoken') !== nt) localStorage.removeItem('Rh-Accesstoken'); } catch (_) {} return nt; }
       } catch (_) {}
       return '';
     }
@@ -134,7 +167,7 @@
             opt.body = JSON.stringify(b || {});
             opt.signal = ac.signal;
             const r = await F(p, opt);
-            return r.json();
+            return await readLimitedJson(r, 20 * 1024 * 1024, 'RunningHub 余额查询'); // I21：JSON 上限 20MB，await 使超时覆盖读体
           } finally {
             clearTimeout(tid);
           }
@@ -198,7 +231,7 @@
         fetchSent = true;
         const res = await F(path, options);
         // Task identifiers exceed JS's safe integer range. Preserve digit strings before parsing.
-        const text = await res.text();
+        const text = await readLimitedText(res, 20 * 1024 * 1024, 'RunningHub 网页请求'); // I21：JSON 上限 20MB，流式累计超限取消
         const redact = s => String(s || '').replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]').replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]').replace(/("(?:access_?token|refresh_?token|apiKey|secretKey|sessionToken)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
         const safeText = redact(text);
         const trace = `${env}；${path.split('?')[0]} → HTTP ${res.status}；返回：${safeText.slice(0, 400)}`;
@@ -227,6 +260,7 @@
       }
       return { error: 'RunningHub 登录已失效（412）', code: 412, rejected: true, env };
     } catch (e) {
+      if (/响应过大/.test(String(e && e.message || e))) return { error: String(e.message).slice(0, 200), trace: env }; // I21：超限已取消读取，不误报超时
       if (!fetchSent) return { error: 'RunningHub 提交前参数准备异常：' + String(e && e.message || e).slice(0, 160), rejected: true, trace: env };
       return { error: 'RunningHub 网页请求超时或连接中断，提交结果可能尚未返回', trace: `${env}；${path.split('?')[0]} 异常：${String(e && e.message || e).slice(0, 200)}` };
     }

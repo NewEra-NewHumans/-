@@ -17,6 +17,13 @@
   ]; // 6 个 Gemini 3 系列免费模型轮换尝试
   const KEY_RE = /\b(AIza[0-9A-Za-z_-]{30,45}|AQ\.[0-9A-Za-z_-]{20,120})\b/g;
   const maskOf = k => (k ? k.slice(0, 6) + '…' + k.slice(-4) : '');
+  // 安全（C17）：importList 是结构化导入（备份恢复），不像 import 那样先经 KEY_RE 从文本里提取，必须自己校验，
+  // 否则任意字符串/超长垃圾都会被当 Key 加密存进池子。校验取宽松口径不误杀新格式：
+  // 现行 Google API Key 为 AIza 开头约 39 字符，AQ. 开头的新式授权 Key 更长（见上方 KEY_RE，约 23~123 字符）；
+  // 故只要求长度 20~200 且字符集为 Key 常见字符（字母数字与 . _ - + / =），不锁死前缀，给未来新格式留余地；
+  // 空格、引号、控制字符等一律拒绝（也防 Key 拼进请求头时带入非法字符）。先查长度再跑正则，超长串不做无谓匹配。
+  const MAX_IMPORT_LIST = 500; // 单次导入上限：正常 Key 池远小于此数，超限截断并计数返回，防异常/恶意备份塞入海量条目撑爆 storage 与逐条加密耗时
+  const isValidGeminiKey = k => typeof k === 'string' && k.length >= 20 && k.length <= 200 && /^[A-Za-z0-9._\-+/=]+$/.test(k);
 
   function createGemini(api, opts = {}) {
     let data = { keys: {}, model: MODEL, rrSeq: 0 };
@@ -245,9 +252,15 @@
             if (rk) have.add(rk);
           }
           const useVault = vaultHooks.isConfigured() && vaultHooks.isUnlocked();
-          let added = 0, dup = 0, n = Object.keys(data.keys).length;
-          for (const x of msg.list || []) {
-            const k = String(x && x.key || '').trim(); if (!k) continue;
+          // 安全（C17）：数量上限——只处理前 MAX_IMPORT_LIST 条，超出部分截断并计数（truncated），不静默吞掉；
+          // msg.list 不是数组时按空列表处理，不让畸形备份把导入打崩。
+          const rawList = Array.isArray(msg.list) ? msg.list : [];
+          const list = rawList.slice(0, MAX_IMPORT_LIST);
+          const truncated = rawList.length - list.length;
+          let added = 0, dup = 0, invalid = 0, n = Object.keys(data.keys).length;
+          for (const x of list) {
+            const k = String(x && x.key || '').trim();
+            if (!isValidGeminiKey(k)) { invalid++; continue; } // 安全（C17）：格式不合规（含空/过短/超长/非法字符）跳过并计数，不存进池子
             if (have.has(k)) { dup++; continue; }
             const id = uid();
             n++;
@@ -261,7 +274,7 @@
           }
           await save();
           if (useVault && added > 0) await vaultHooks.onMutate?.(currentVaultItems());
-          notify(); return { added, dup };
+          notify(); return { added, dup, invalid, truncated }; // 新增 invalid/truncated 计数，added/dup 保持原义兼容旧调用方
         }
         case 'test': {
           if (isVaultLocked()) throw Error('已锁定：请先在控制台输入主密码解锁密码库');

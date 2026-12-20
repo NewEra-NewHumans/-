@@ -3179,7 +3179,8 @@
     openBatchImportDialog();
   };
 
-  browser.runtime.onMessage.addListener(m => {
+  browser.runtime.onMessage.addListener((m, sender) => {
+    if (!Tk.fromSelf(sender)) return; // 只接受本扩展后台/扩展页消息，挡网页/内容脚本伪造
     if (m?.event === 'bam.keepass.changed' && Tk.tab === 'vault') {
       void loadAndRenderVault();
     }

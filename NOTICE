@@ -1,0 +1,44 @@
+火狐多账户管理 — 第三方组件与许可证说明（NOTICE）
+====================================================
+
+本软件随附以下第三方组件。对外分发（包括 xpi / 安装包 / 更新包）时，
+须随包附带本说明，并按 GPL 要求提供对应源码（下方地址）。
+
+1. ffmpeg.wasm
+   - @ffmpeg/ffmpeg 0.12.15（wrapper，MIT 许可证）
+     源码：https://github.com/ffmpegwasm/ffmpeg.wasm
+   - @ffmpeg/core（GPL-2.0-or-later）
+     内含 FFmpeg n5.1.4（GPL-2.0-or-later 构建）及以下编解码组件：
+       libx264（GPL-2.0-or-later）  https://www.videolan.org/developers/x264.html
+       libx265（GPL-2.0-or-later）  https://www.x265.org/
+       libvpx（BSD-3-Clause）       https://chromium.googlesource.com/webm/libvpx
+       libwebp（BSD-3-Clause）      https://chromium.googlesource.com/webm/libwebp
+       libmp3lame（LGPL-2.0-or-later）https://lame.sourceforge.io/
+       libopus（BSD-3-Clause）      https://opus-codec.org/
+       libass（ISC）                https://github.com/libass/libass
+     FFmpeg 源码：https://ffmpeg.org/download.html （版本 n5.1.4）
+     ffmpeg.wasm 构建脚本与 core 源码：https://github.com/ffmpegwasm/ffmpeg.wasm
+
+   GPL-2.0 说明：@ffmpeg/core 以 GPL-2.0-or-later 授权。分发本软件时，
+   接收者有权按 GPL-2.0 获得 core 对应源码（上方地址即源码获取方式），
+   并可按 GPL 条款再分发/修改该组件。GPL-2.0 全文：
+   https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+   本软件其余代码的授权不因此改变；core 以独立 wasm 文件形式随包分发，
+   运行时由本地文件加载，不联网下载。
+
+   用途：Dola 下载的 H.265 视频在后台转成 H.264（见 src/video-transcode.js）。
+
+2. Vendored 文件清单与 SHA-256（随包文件，校验完整性用）
+
+   67a48f11645f85439f3fde4f2119042c16b374b910206b7a7a24f342e28dcae3  src/lib/ffmpeg-core/ffmpeg-core.js
+   9f57947a5bd530d8f00c5b3f2cb2a3492faa7e5d823315342d6a8656d0a6b7b7  src/lib/ffmpeg-core/ffmpeg-core.wasm
+   9ab9f98062a702fe52c2a604a40d8d30f6afe78a84df4434a66ba9775dc02f22  src/lib/ffmpeg/classes.js
+   05f368d7a7113f73fa473a75a30c52d893694e7362aa01ff9d41d548ce356578  src/lib/ffmpeg/const.js
+   619310d7ef5fe5fefa0a31927db862b7c291713cfef4d71753fa8aafd18f4db6  src/lib/ffmpeg/errors.js
+   cad19572420f7ead17272082d9582ebaed7f2856e19875542f83daf8d25d3b5d  src/lib/ffmpeg/index.js
+   72f80e6fd44fcd18b55c9a0deb3bc70b9bb37480cf969045ca4521f5a11300f5  src/lib/ffmpeg/types.js
+   8c2e0e16445f8d3a0acbb812f2c60541a92c88ed0bf9ffe96c52e7fb6c8b1d72  src/lib/ffmpeg/utils.js
+   6427aa6f5eeb424411f530bcc74b21ab7bf9f866e8cf18705692d6cb9172adbb  src/lib/ffmpeg/worker.js
+
+   注：src/lib/ffmpeg/const.js 已本地修改（删除 unpkg 远程加载回退，
+   CORE_URL 置空），其哈希与上游 0.12.15 原版不同，属本软件的本地补丁。

@@ -1,0 +1,26 @@
+# 密钥与环境配置（.env.example 只含变量名，可入库）
+.env
+.env.*
+!.env.example
+
+# 密码库与账号导出/备份（含登录态与凭据，绝不入库）
+*.kdbx
+*账号导出*
+*account-export*
+*accounts-export*
+*备份*.json
+*backup*.json
+*.bak
+
+# 构建产物与安装包
+dist/
+packages/
+*.xpi
+!src/themes/*.xpi
+
+# 诊断日志
+*diagnose*.log
+*diagnostic*.log
+*.log
+
+node_modules/

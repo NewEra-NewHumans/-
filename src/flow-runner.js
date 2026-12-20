@@ -136,7 +136,10 @@ function createFlowRunner(api) {
   }
 
   const MIN_VIDEO_BYTES = 50 * 1024; // anything smaller is an error page, not a video
+  const MAX_BLOB_BYTES = 300 * 1024 * 1024; // I7：blob 整段 base64 入后台上限 300MB，超限保留原下载/走直链
+  const isMp4Head = b => !!b && b.length >= 12 && String.fromCharCode(b[4], b[5], b[6], b[7]) === 'ftyp';
   async function downloadOnce(url, filename, cookieStoreId) {
+    filename = root.BAMFlowPlan?.safePath ? root.BAMFlowPlan.safePath(filename) : filename; // I8：落盘前统一清洗
     let id;
     try { id = await api.downloads.download({ url, filename, cookieStoreId, conflictAction: 'uniquify', saveAs: false }); rememberClaimed(id); }
     catch (e) { return { ok: false, error: '无法开始下载：' + (e.message || e) }; }
@@ -144,7 +147,7 @@ function createFlowRunner(api) {
       const [d] = await api.downloads.search({ id });
       if (d && d.state === 'complete') {
         const bytes = d.fileSize || d.bytesReceived || 0;
-        if (!/^video\//i.test(d.mime || '') && !/application\/octet-stream/i.test(d.mime || '')) {
+        if (!/^video\//i.test(d.mime || '') && !(/application\/octet-stream/i.test(d.mime || '') && /\.mp4$/i.test(d.filename || ''))) { // I6：octet-stream 须同时 .mp4
           await api.downloads.removeFile(id).catch(() => {}); await api.downloads.erase({ id }).catch(() => {});
           return { ok: false, error: `下载到的不是视频（${d.mime || '未知类型'}），已删除` };
         }
@@ -163,8 +166,17 @@ function createFlowRunner(api) {
     const started = Date.now(); const seen = [];
     // Only this account's own download (several accounts may download at the same time).
     const onCreated = item => {
-      if (seen.length || Date.parse(item.startTime) < started - 2000 || claimedDownloads.has(item.id)) return;
-      if (item.cookieStoreId && item.cookieStoreId !== cookieStoreId) return;
+      // I5 联合匹配：容器一致（缺失不放行）+ 时间窗 + 来源信号；未知来源不认领/不取消/不删除
+      if (seen.length || claimedDownloads.has(item.id)) return;
+      const t0 = Date.parse(item.startTime);
+      if (!Number.isFinite(t0) || t0 < started - 2000 || t0 > started + 180000) return;
+      if (!item.cookieStoreId || item.cookieStoreId !== cookieStoreId) return;
+      const url = item.url || '', ref = item.referrer || '';
+      const fromFlow = /^https:\/\/(flow\.google\.com|labs\.google)\//.test(ref)
+        || /^https:\/\/flow-content\.google\//.test(url)
+        || /^blob:https:\/\/(flow\.google\.com|labs\.google)\//.test(url);
+      const looksVideo = /\.mp4(\?|$)/i.test(url) || /\.mp4$/i.test(item.filename || '') || /^video\//i.test(item.mime || '');
+      if (!fromFlow && !looksVideo) return;
       rememberClaimed(item.id); seen.push(item);
     };
     api.downloads.onCreated.addListener(onCreated);
@@ -193,14 +205,17 @@ function createFlowRunner(api) {
           const resp = await W.fetch(url);
           if (!resp.ok) return { error: 'HTTP ' + resp.status };
           const blob = await resp.blob();
+          if (blob.size > 300 * 1024 * 1024) return { error: 'blob 超过 300MB 上限', tooBig: true };
+          const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+          if (!(head.length >= 12 && String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp')) return { error: 'blob 不是 MP4（文件头校验失败）' };
           const dataUrl = await new Promise((ok, fail) => { const fr = new W.FileReader();
             fr.addEventListener('load', () => ok(String(fr.result))); fr.addEventListener('error', () => fail(new Error('FileReader 失败'))); fr.readAsDataURL(blob); });
           return { b64: dataUrl.slice(dataUrl.indexOf(',') + 1) };
         } catch (e) { return { error: String(e && e.message || e) }; }
       })();` }).catch(e => [{ error: String(e.message || e) }]);
-      const bytes = res?.b64 ? b64ToBytes(res.b64) : null;
-      if (!bytes) menu.blobError = res?.error || '读取页面文件失败';
-      if (bytes && bytes.byteLength >= MIN_VIDEO_BYTES) {
+      const bytes = (res?.b64 && res.b64.length <= MAX_BLOB_BYTES * 1.4) ? b64ToBytes(res.b64) : null;
+      if (!bytes) menu.blobError = res?.error || '读取页面文件失败'; // 超限时保留 Flow 原下载（下方路径）
+      if (bytes && bytes.byteLength >= MIN_VIDEO_BYTES && isMp4Head(bytes.subarray(0, 16))) {
         const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
         const r = await downloadOnce(url, filename, cookieStoreId);
         setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -244,8 +259,10 @@ function createFlowRunner(api) {
       if (page?.ok || page?.pending || page?.failed) break;
     }
     if (!page?.ok) return { ok: false, pending: !!page?.pending, failed: page?.failed || null, notFound: !!page?.notFound, error: page?.error || '失败', menu: { ...(page || {}), b64: undefined } };
+    if (!page.b64 || page.b64.length > MAX_BLOB_BYTES * 1.4) return { ok: false, error: '视频超过 300MB 上限，未读入后台（请用下载直链/手动下载）' }; // I7
     const bytes = b64ToBytes(page.b64);
     if (bytes.byteLength < MIN_VIDEO_BYTES) return { ok: false, error: `视频文件只有 ${bytes.byteLength} 字节` };
+    if (!isMp4Head(bytes.subarray(0, 16))) return { ok: false, error: '读到的不是 MP4 视频（文件头校验失败）' };
     const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
     try {
       const r = await downloadOnce(url, filename, cookieStoreId);

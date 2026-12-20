@@ -8,6 +8,11 @@
   const plat = () => Tk.plat(D.platform) || Tk.plat('flow');
   const persist = () => { if (ready) Tk.draft.save(D); };
   const isOtherCreatePlat = () => !!(Tk.createShell && (Tk.createShell.isRh() || Tk.createShell.isDola() || (Tk.createShell.isVids && Tk.createShell.isVids()) || Tk.createShell.isColab()));
+  // 导入防 DoS 上限（阈值宽松，正常批量几百行/几百张图不受影响，超限截断并明确 toast）：
+  // 表格文本 ≤2000 万字符、行 ≤5000、列 ≤64、单元格 ≤20000 字符；HTML 粘贴/文件 ≤6400 万字符
+  // （含内嵌图片，与 Omni 图文包 64MB 口径一致）；单次拖放/文件夹扫描 ≤5000 个文件、图片 ≤1000 张
+  // （单图字节/像素上限见 tasks-core 的 Tk.IMG_LIMITS：50MB、8000×8000/64MP）。
+  const LIM = { tableChars: 20 * 1000 * 1000, rows: 5000, cols: 64, cell: 20000, htmlChars: 64 * 1000 * 1000, dropFiles: 5000, images: (Tk.IMG_LIMITS && Tk.IMG_LIMITS.count) || 1000 };
 
   const newSeg = (extra = {}) => ({ key: Tk.newKey(), imageId: null, imageName: '', prompt: '', duration: defaults().duration, footage: defaults().footage, aspect: defaults().aspect, resolution: defaults().resolution || '720p', ...extra });
   const optsOf = (f, s = defaults()) => (plat().optionsFor && plat().optionsFor(f.key, s)) || f.options;
@@ -141,7 +146,9 @@
 
   async function storeFiles(entries) {
     if (Tk.prepImages) {
-      const maybe = entries.filter(e => Tk.maybeImg(e.file)), skipped = entries.length - maybe.length;
+      let maybe = entries.filter(e => Tk.maybeImg(e.file));
+      const skipped = entries.length - maybe.length;
+      if (maybe.length > LIM.images) { toast(`单次最多导入 ${LIM.images} 张图片，超出 ${maybe.length - LIM.images} 张已忽略`, true); maybe = maybe.slice(0, LIM.images); }
       if (skipped) toast(X.notImages(skipped), true);
       const out = [], badAll = [];
       for (const e of maybe) {
@@ -157,7 +164,9 @@
       if (badAll.length && Tk.imgFail) Tk.imgFail(badAll);
       return out;
     }
-    const imgs = entries.filter(e => isImage(e.file)), skipped = entries.length - imgs.length;
+    let imgs = entries.filter(e => isImage(e.file));
+    const skipped = entries.length - imgs.length;
+    if (imgs.length > LIM.images) { toast(`单次最多导入 ${LIM.images} 张图片，超出 ${imgs.length - LIM.images} 张已忽略`, true); imgs = imgs.slice(0, LIM.images); }
     if (skipped) toast(X.notImages(skipped), true);
     const out = [];
     for (const e of imgs) { const r = await Tk.draft.addImage(D, e.file); out.push({ ...r, path: e.path || e.file.name }); }
@@ -277,24 +286,39 @@
     return num == null ? null : Object.entries(D.lib).find(([k]) => /^\d+$/.test(Tk.stem(k)) && Number(Tk.stem(k)) === num)?.[1] || null;
   };
 
-  async function walk(entry, out) {
-    if (entry.isFile) await new Promise(r => entry.file(f => { out.push({ file: f, path: entry.fullPath.replace(/^\//, '') }); r(); }, r));
+  // 文件夹遍历上限：最多收集 LIM.dropFiles 个文件、目录深度 ≤32，超限停止扫描并标记截断（防超大目录树卡死页面）
+  async function walk(entry, out, depth = 0, state = {}) {
+    if (out.length >= LIM.dropFiles) { state.truncated = true; return; }
+    if (entry.isFile) await new Promise(r => entry.file(f => { if (out.length < LIM.dropFiles) out.push({ file: f, path: entry.fullPath.replace(/^\//, '') }); else state.truncated = true; r(); }, r));
     else if (entry.isDirectory) {
+      if (depth >= 32) { state.truncated = true; return; }
       const rd = entry.createReader(); let all = [];
-      for (;;) { const b = await new Promise(r => rd.readEntries(r, () => r([]))); if (!b.length) break; all = all.concat(b); }
-      for (const c of all) await walk(c, out);
+      for (;;) { const b = await new Promise(r => rd.readEntries(r, () => r([]))); if (!b.length) break; all = all.concat(b); if (all.length > LIM.dropFiles) { state.truncated = true; break; } }
+      for (const c of all) { if (out.length >= LIM.dropFiles) { state.truncated = true; break; } await walk(c, out, depth + 1, state); }
     }
   }
 
   async function filesFromDrop(dt) {
     const entries = [], loose = [];
     for (const it of [...(dt.items || [])]) { const en = it.webkitGetAsEntry && it.webkitGetAsEntry(); if (en) entries.push(en); else { const f = it.getAsFile && it.getAsFile(); if (f) loose.push({ file: f, path: f.name }); } }
-    const out = [...loose];
-    for (const en of entries) await walk(en, out);
-    return out.length ? out : [...(dt.files || [])].map(f => ({ file: f, path: f.name }));
+    const state = {};
+    let out = loose.slice(0, LIM.dropFiles);
+    if (loose.length > LIM.dropFiles) state.truncated = true;
+    for (const en of entries) { if (out.length >= LIM.dropFiles) { state.truncated = true; break; } await walk(en, out, 0, state); }
+    if (!out.length) {
+      const files = [...(dt.files || [])];
+      if (files.length > LIM.dropFiles) state.truncated = true;
+      out = files.slice(0, LIM.dropFiles).map(f => ({ file: f, path: f.name }));
+    }
+    if (state.truncated) toast(`文件太多：单次最多扫描 ${LIM.dropFiles} 个文件，超出部分已忽略`, true);
+    return out;
   }
 
-  const fromInput = files => [...files].map(f => ({ file: f, path: f.webkitRelativePath || f.name }));
+  const fromInput = files => {
+    const list = [...files];
+    if (list.length > LIM.dropFiles) toast(`文件太多：单次最多扫描 ${LIM.dropFiles} 个文件，超出 ${list.length - LIM.dropFiles} 个已忽略`, true);
+    return list.slice(0, LIM.dropFiles).map(f => ({ file: f, path: f.webkitRelativePath || f.name }));
+  };
   function dropZone(node, handler) {
     node.addEventListener('dragover', e => { e.preventDefault(); e.stopPropagation(); node.classList.add('over'); });
     node.addEventListener('dragleave', e => { if (!node.contains(e.relatedTarget)) node.classList.remove('over'); });
@@ -888,20 +912,28 @@
     D.products = []; D.redo = []; D.tableSlots = 2; await Tk.draft.gc(D, new Set()); renderAll(); persist();
   }
 
+  // 表格解析上限：行 ≤5000、列 ≤64、单元格 ≤20000 字符，超限截断并在 rows.limitHit 里说明（调用方 toast）
   function parseTable(text) {
-    text = text.replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
+    text = String(text || '').replace(/\r\n?/g, '\n').replace(/^\uFEFF/, '');
     const first = text.split('\n').find(l => l.trim()) || '', delim = first.includes('\t') ? '\t' : ',';
-    const rows = []; let row = [], cell = '', q = false;
+    const rows = []; let row = [], cell = '', q = false, limitHit = '', capped = false;
+    const addCh = ch => { if (cell.length < LIM.cell) cell += ch; else limitHit = limitHit || `单元格超过 ${LIM.cell} 字符，已截断`; };
+    const pushCell = () => { if (row.length < LIM.cols) row.push(cell); else limitHit = limitHit || `列数超过 ${LIM.cols} 列，超出列已忽略`; cell = ''; };
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-      if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+      if (q) { if (ch === '"') { if (text[i + 1] === '"') { addCh('"'); i++; } else q = false; } else addCh(ch); }
       else if (ch === '"' && cell === '') q = true;
-      else if (ch === delim) { row.push(cell); cell = ''; }
-      else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
-      else cell += ch;
+      else if (ch === delim) pushCell();
+      else if (ch === '\n') {
+        pushCell(); rows.push(row); row = [];
+        if (rows.length >= LIM.rows) { limitHit = limitHit || `行数超过 ${LIM.rows} 行，超出部分已忽略`; capped = true; break; }
+      }
+      else addCh(ch);
     }
-    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
-    return rows.filter(r => r.some(c => c.trim() !== ''));
+    if (!capped && (cell !== '' || row.length)) { pushCell(); rows.push(row); }
+    const out = rows.filter(r => r.some(c => c.trim() !== ''));
+    if (limitHit) out.limitHit = limitHit;
+    return out;
   }
 
   const colKey = h => {
@@ -933,7 +965,9 @@
   function jsonRows(text) {
     let list; try { list = JSON.parse(text); } catch (_) { return null; }
     if (!Array.isArray(list)) return null;
-    return list.filter(o => o && typeof o === 'object').map(o => {
+    const limitHit = list.length > LIM.rows ? `行数超过 ${LIM.rows} 行，超出部分已忽略` : '';
+    if (limitHit) list = list.slice(0, LIM.rows);
+    const out = list.filter(o => o && typeof o === 'object').map(o => {
       const clip = String(o.download_path || o.seg || '').split(/[\\/]/).pop() || '';
       const arr = Array.isArray(o.images) ? o.images.map(x => String(x || '').trim()).filter(Boolean) : [];
       return {
@@ -950,9 +984,13 @@
         seg: clip
       };
     });
+    if (limitHit) out.limitHit = limitHit;
+    return out;
   }
 
   function importRows(rows, objects) {
+    let truncated = 0, cellTruncated = 0;
+    if (rows.length > LIM.rows) { truncated = rows.length - LIM.rows; rows = rows.slice(0, LIM.rows); }
     const cols = ['name', 'seg', 'image', 'prompt', 'duration', 'copies'];
     let map = cols;
     if (objects) { map = null; }
@@ -964,6 +1002,7 @@
     const byName = new Map(), order = []; let last = '';
     rows.forEach((cells, idx) => {
       const r = {}; if (map) map.forEach((k, i) => { if (k) r[k] = (cells[i] ?? '').trim(); }); else Object.assign(r, cells);
+      for (const k of Object.keys(r)) if (typeof r[k] === 'string' && r[k].length > LIM.cell) { r[k] = r[k].slice(0, LIM.cell); cellTruncated++; }
       if (!r.image && !r.prompt && !r.name) return;
       // Support single-cell multi-image shorthand (e.g. "01.png | 02.png | 03.png | 04.png") when extra slots are empty
       if (r.image && !r.endImage && !r.image3 && !r.image4 && /[|+;,；，]/.test(r.image)) {
@@ -1001,10 +1040,17 @@
       D.products.push(newProduct(Tk.draft.safeName(p.name), segs));
     }
     afterChange();
-    return { products: order.length, segs: segCount, missing };
+    return { products: order.length, segs: segCount, missing, truncated, cellTruncated };
   }
+  const limitWarn = (rows, r) => [
+    rows && rows.limitHit,
+    r && r.truncated ? `行数超过 ${LIM.rows} 行，超出 ${r.truncated} 行已忽略` : '',
+    r && r.cellTruncated ? `${r.cellTruncated} 个单元格超过 ${LIM.cell} 字符，已截断` : ''
+  ].filter(Boolean).join('；');
 
   async function htmlImport(html) {
+    // HTML 总长上限 6400 万字符（含内嵌 data 图片，与 Omni 64MB 口径一致），解析前先拒
+    if (String(html || '').length > LIM.htmlChars) return toast('导入的 HTML 过大（超过 64MB 上限），请拆分后再导入', true);
     const doc = new window.DOMParser().parseFromString(html, 'text/html');
     const cellText = c => ((c && (c.querySelector('pre') || c)).textContent || '').replace(/\u00a0/g, ' ').trim();
     const ext = src => { const m = /^data:image\/(\w+)/i.exec(src); return m ? (m[1] === 'jpeg' ? 'jpg' : m[1].toLowerCase()) : 'png'; };
@@ -1013,16 +1059,25 @@
       return alt && /\.\w{2,4}$/.test(alt) ? alt : (cellText(c).split(/\s+/)[0] || '');
     };
     const pics = new Map(), rows = [], SEG = /^\d+\s*-\s*\d+$/;
-    let anon = 0;
+    let anon = 0, scanned = 0, htmlWarn = '';
     for (const tr of doc.querySelectorAll('tr')) {
-      const cells = [...tr.children], si = cells.findIndex(c => SEG.test(cellText(c)));
+      // 扫描行数上限：最多看 10000 个 tr、收 5000 行数据，超限截断并提示
+      if (++scanned > LIM.rows * 2 || rows.length >= LIM.rows) { htmlWarn = `表格行数超过上限，只导入前 ${LIM.rows} 行`; break; }
+      const cells = [...tr.children].slice(0, LIM.cols), si = cells.findIndex(c => SEG.test(cellText(c)));
       if (si < 1) continue;
       const before = cells.slice(0, si), after = cells.slice(si + 1);
       const pic = (c, extra) => {
         const im = [c, ...(extra || [])].map(x => x && x.querySelector('img')).find(Boolean);
         let name = nameOf(c, im);
         if (im && !name) name = 'pic' + (++anon);
-        if (im && name) { if (!/\.\w{2,4}$/.test(name)) name += '.' + ext(im.src); if (!pics.has(name.toLowerCase())) pics.set(name.toLowerCase(), { name, src: im.src }); }
+        if (im && name) {
+          if (!/\.\w{2,4}$/.test(name)) name += '.' + ext(im.src);
+          // 内嵌图片数量上限 1000 张，超出的行会按缺图提示
+          if (!pics.has(name.toLowerCase())) {
+            if (pics.size >= LIM.images) htmlWarn = htmlWarn || `内嵌图片超过 ${LIM.images} 张，超出部分已忽略`;
+            else pics.set(name.toLowerCase(), { name, src: im.src });
+          }
+        }
         return name;
       };
       const p1 = pic(before[0], after.filter(c => c.querySelector('img')));
@@ -1037,15 +1092,22 @@
       else rows.push([p1, p2, cellText(cells[si]), promptTxt, footage, secs]);
     }
     if (!rows.length) return toast(X.importEmpty, true);
+    let picSkipped = 0;
     for (const { name, src } of pics.values()) {
       if (!/^(data:image\/|blob:)/i.test(src)) continue;
+      // data URI 长度先检：50MB 图片的 base64 约 6700 万字符，超长直接跳过不解码
+      if (src.length > 70 * 1000 * 1000) { picSkipped++; continue; }
       try {
         const blob = await (await fetch(src)).blob();
-        await Tk.draft.addImage(D, new File([blob], name, { type: blob.type || 'image/png', lastModified: 0 }));
+        const file = new File([blob], name, { type: blob.type || 'image/png', lastModified: 0 });
+        // 单图字节/像素上限（50MB、8000×8000/64MP），与拖放导入同一口径
+        if (Tk.imgTooBig && await Tk.imgTooBig(file)) { picSkipped++; continue; }
+        await Tk.draft.addImage(D, file);
       } catch (_) {}
     }
     const r = importRows(rows.map(x => x.slice()));
-    toast(X.importDone(r.products, r.segs, r.missing), !!r.missing);
+    const warn = [htmlWarn, picSkipped ? `${picSkipped} 张内嵌图片过大已跳过` : '', limitWarn(null, r)].filter(Boolean).join('；');
+    toast(X.importDone(r.products, r.segs, r.missing) + (warn ? `；${warn}` : ''), !!r.missing || !!warn);
   }
 
   const hasPicTable = h => !!h && /<img\b/i.test(h) && /<tr\b/i.test(h);
@@ -1114,10 +1176,13 @@
 
   function runImport(text) {
     try { const b = window.BAMOmniImport.parse(text); if (b) { importOmni(b).catch(e => toast(e.message, true)); return; } } catch (e) { toast(e.message, true); return; }
+    // 表格/JSON 文本总长上限 2000 万字符（Omni 图文包已在上面按 64MB 口径单独校验）
+    if (text.length > LIM.tableChars) return toast(`导入内容过大（约 ${(text.length / 1000000).toFixed(1)}MB 文本，上限 20MB），请拆分后再导入`, true);
     const objs = /^\s*\[/.test(text) ? jsonRows(text) : null;
     const rows = objs || parseTable(text); if (!rows.length) return toast(X.importEmpty, true);
     const r = importRows(rows, !!objs);
-    toast(X.importDone(r.products, r.segs, r.missing), !!r.missing);
+    const warn = limitWarn(rows, r);
+    toast(X.importDone(r.products, r.segs, r.missing) + (warn ? `；${warn}` : ''), !!r.missing || !!warn);
   }
 
   function renderAll() {
@@ -1163,6 +1228,8 @@
       const cd = e.clipboardData; if (!cd || isOtherCreatePlat()) return;
       if (omniBusy) { e.preventDefault(); return; }
       const html = cd.getData('text/html'), text = cd.getData('text/plain') || '';
+      // 粘贴总长上限 6400 万字符（Omni/HTML 内嵌图口径），超限直接提示，不做后续 split/解析
+      if (html.length > LIM.htmlChars || text.length > LIM.htmlChars) { e.preventDefault(); toast('粘贴内容过大（超过 64MB 上限），请拆分后再导入', true); return; }
       try { const b = window.BAMOmniImport.parse(text); if (b) { e.preventDefault(); importOmni(b).catch(x => toast(x.message, true)); return; } } catch (x) { e.preventDefault(); toast(x.message, true); return; }
       const targetEl = e.target || {};
       const inBox = /^(TEXTAREA|INPUT|SELECT)$/.test(targetEl.tagName || '');
@@ -1180,6 +1247,7 @@
       const f = e.target.files[0]; e.target.value = '';
       if (f) {
         if (f.size > 64 * 1024 * 1024) { toast('导入文件超过 64 MB 上限', true); return; }
+        if (/\.(csv|tsv|txt)$/i.test(f.name) && f.size > 20 * 1024 * 1024) { toast('表格文件超过 20 MB 上限，请拆分后再导入', true); return; }
         const t = await f.text();
         if (/\.html?$/i.test(f.name) || hasPicTable(t)) htmlImport(t).catch(x => toast(x.message, true));
         else runImport(t);

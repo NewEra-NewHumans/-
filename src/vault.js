@@ -41,15 +41,24 @@
       pwBytes.fill(0);
     }
   };
-  const unwrap = async (pw, extractable) => C.unwrapKey('raw', unb64(meta.wrapped), await kek(pw, unb64(meta.salt)), 'AES-KW', 'AES-GCM', extractable, ['encrypt', 'decrypt']);
+  const unwrapWith = async (pw, m, extractable) => C.unwrapKey('raw', unb64(m.wrapped), await kek(pw, unb64(m.salt)), 'AES-KW', 'AES-GCM', extractable, ['encrypt', 'decrypt']);
+  const unwrap = async (pw, extractable) => unwrapWith(pw, meta, extractable);
   // Recovery code (shown once when the master password is set): a second way to open the same data key.
-  const unwrapR = async (code, extractable) => C.unwrapKey('raw', unb64(meta.wrappedR), await kek(normCode(code), unb64(meta.saltR)), 'AES-KW', 'AES-GCM', extractable, ['encrypt', 'decrypt']);
+  const unwrapRWith = async (code, m, extractable) => C.unwrapKey('raw', unb64(m.wrappedR), await kek(normCode(code), unb64(m.saltR)), 'AES-KW', 'AES-GCM', extractable, ['encrypt', 'decrypt']);
+  const unwrapR = async (code, extractable) => unwrapRWith(code, meta, extractable);
   const normCode = c => String(c || '').toUpperCase().replace(/[^A-Z2-9]/g, '');
   const newCode = () => { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', r = crypto.getRandomValues(new Uint8Array(24)); let s = ''; for (let i = 0; i < 24; i++) s += A[r[i] % A.length] + (i % 4 === 3 && i < 23 ? '-' : ''); return s; };
 
   const init = (async () => {
     meta = await get('meta');
     promptDone = !!(await get('promptDone'));
+    // 安全（C18）：metaNext 是 setPassword 的暂存包裹。meta 已是同一份 password 包裹说明切换已完成，补清暂存与旧 dk；
+    // 若 meta 仍是 auto 说明上次切换中途崩溃、可能已有部分密文换成新钥匙，保留 metaNext 供人工恢复，绝不自动删。
+    const stagedMeta = await get('metaNext').catch(() => undefined);
+    if (stagedMeta && meta && meta.mode === 'password' && stagedMeta.wrapped === meta.wrapped) {
+      await del('metaNext').catch(() => {});
+      await del('dk').catch(() => {});
+    }
     if (!meta) {
       key = await newKey(false);
       await put('dk', key);
@@ -106,12 +115,18 @@
   }
   // Re-encrypt everything with a new data key: every module turns each of its secrets with t(old) → new.
   async function rekey(next) {
-    oldKey = key; key = next;
-    const t = async v => { if (!v) return v; const plain = isSealed(v) ? await decWith([oldKey], v) : v; return encWith(next, plain); };
+    const prev = key;
+    oldKey = prev; key = next;
+    // 正向/逆向都同时认新旧钥匙：hook 半途失败时已转与未转的密文混在一起，逆向回滚才能逐条转回旧钥匙，
+    // 而不是只把内存里的 key 指针拨回去、留下一半新钥匙密文再也解不开。
+    const t = async v => { if (!v) return v; const plain = isSealed(v) ? await decWith([prev, next], v) : v; return encWith(next, plain); };
+    const back = async v => { if (!v) return v; const plain = isSealed(v) ? await decWith([next, prev], v) : v; return encWith(prev, plain); };
+    const attempted = [];
     try {
-      for (const h of rekeyHooks) await h(t);
+      for (const h of rekeyHooks) { attempted.push(h); await h(t); }
     } catch (err) {
-      key = oldKey;
+      for (const h of attempted.reverse()) { try { await h(back); } catch (_) {} }
+      key = prev;
       throw err;
     } finally {
       oldKey = null;
@@ -122,16 +137,45 @@
     if (!key) throw Error('已锁定');
     if (meta.mode === 'password') throw Error('已经设置了主密码');
     if (String(pw || '').length < 6) throw Error('主密码至少 6 位');
+    const prevMeta = meta, prevKey = key;
     const salt = crypto.getRandomValues(new Uint8Array(16)), saltR = crypto.getRandomValues(new Uint8Array(16)), dk = await newKey(true), code = newCode();
     const wrapped = b64(await C.wrapKey('raw', dk, await kek(pw, salt), 'AES-KW'));
     const wrappedR = b64(await C.wrapKey('raw', dk, await kek(normCode(code), saltR), 'AES-KW'));
     const newMeta = { mode: 'password', salt: b64(salt), wrapped, saltR: b64(saltR), wrappedR };
-    meta = newMeta;
-    const locked = await unwrap(pw, false); // keep only a non-extractable copy in memory
-    await put('meta', newMeta);
-    await put('promptDone', true); promptDone = true;
-    await rekey(locked);
-    await del('dk'); oldKey = null;
+    // 安全（C18）：先验证新包裹确实能用主密码与恢复码解开、且解出的钥匙能加解密，再动任何已存数据；
+    // 验证不过直接报错，此时 meta/密文/dk 全是原样，不存在「meta 已切换、密文一半新一半旧」的中间态。
+    let locked;
+    try {
+      locked = await unwrapWith(pw, newMeta, false); // keep only a non-extractable copy in memory
+      await unwrapRWith(code, newMeta, false);
+      const probe = await encWith(locked, 'bam-vault-probe');
+      if (await decWith([locked], probe) !== 'bam-vault-probe') throw Error('probe mismatch');
+    } catch (_) {
+      throw Error('主密码包裹验证失败，未做任何更改');
+    }
+    // 新包裹先写暂存区并回读验证（防 IndexedDB 写坏/写一半），确认无误才 rekey 并正式切换 meta。
+    await put('metaNext', newMeta);
+    try {
+      const staged = await get('metaNext');
+      if (!staged || staged.wrapped !== newMeta.wrapped) throw Error('暂存包裹回读不一致');
+      await unwrapWith(pw, staged, false);
+      await rekey(locked);
+      meta = newMeta;
+      await put('meta', newMeta);
+    } catch (err) {
+      // 回滚：rekey 内部失败已自行逆向转回；若 rekey 成功但 meta 写入失败，这里再逆向转回旧钥匙，
+      // 并恢复旧 meta、清掉暂存，让失败不留半切换状态。
+      try { if (key === locked) await rekey(prevKey); } catch (_) {}
+      meta = prevMeta;
+      try { await put('meta', prevMeta); } catch (_) {}
+      try { await del('metaNext'); } catch (_) {}
+      throw err;
+    }
+    // 切换已完成，以下清理失败不影响安全性（启动时 init 会补清），不把成功误报成失败。
+    try { await put('promptDone', true); promptDone = true; } catch (_) {}
+    try { await del('dk'); } catch (_) {}
+    try { await del('metaNext'); } catch (_) {}
+    oldKey = null;
     return { ...state(), recovery: code };
   }
   // Forgot the master password: open with the recovery code and set a new password (the recovery code stays valid).
@@ -173,14 +217,15 @@
     await init;
     if (meta && meta.mode === 'password') {
       if (!key) {
-        if (pw) {
-          try { key = await unwrap(pw, false); } catch (_) {}
-        }
-        if (!key) {
-          if (!force) throw Error('主密码不对');
-          key = await newKey(false);
-        }
+        // 安全（C8）：锁定状态下没有正确主密码就绝不移除主密码保护。force（及任何 cfg 标志）不能代替认证——
+        // 旧逻辑在 force 时直接生成新钥匙覆盖 dk/meta，等于静默降级且旧密文永久解不开。
+        // vault 只跑在后台、没有可弹确认的 UI 通道，所以这里明确拒绝并返回可读错误，由调用方提示用户先解锁/输主密码；
+        // 带正确密码的正常合并流程不受影响。force 参数保留兼容旧调用，但不再绕过认证。
+        void force;
+        if (!pw) throw Error('主密码保护仍在：未提供主密码，不能静默移除主密码保护（请先解锁或输入主密码后再合并）');
+        try { key = await unwrap(pw, false); } catch (_) { throw Error('主密码不对：不能移除主密码保护'); }
       }
+      // key 已存在说明本会话已用主密码解锁（或刚在上面验证通过），属于已认证状态，可以退休到 auto。
       await put('dk', key);
       meta = { mode: 'auto' };
       await put('meta', meta);

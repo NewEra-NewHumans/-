@@ -117,7 +117,8 @@
     }
     Tk.initQueue();
     Tk.showTab('create'); // opening the app always starts at "new task"
-    browser.runtime.onMessage.addListener(m => { if (m?.event === 'bam.flow.changed' || m?.event === 'bam.muse.changed') void Tk.refresh(); });
+    // 只接受本扩展后台/扩展页广播，挡网页/内容脚本伪造刷新事件
+    browser.runtime.onMessage.addListener((m, sender) => { if (!Tk.fromSelf(sender)) return; if (m?.event === 'bam.flow.changed' || m?.event === 'bam.muse.changed') void Tk.refresh(); });
     Tk.initCreate().finally(() => call('syncAccounts').catch(() => {}).finally(Tk.refresh));
     document.addEventListener('visibilitychange', () => { if (!document.hidden) void Tk.refresh(); });
     setInterval(() => { if (!document.hidden) void Tk.refresh(); }, 4000);

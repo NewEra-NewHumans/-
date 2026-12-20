@@ -8,6 +8,10 @@
   const DB = window.BAMFlowDB;
   const meta = () => window.BAMPlatforms?.vids;
   const MAX_REFS = 7;
+  // 导入防 DoS 上限（与 Flow 同口径，阈值宽松，正常批量几百行/几百张图不受影响，超限截断并明确 toast）：
+  // 表格文本 ≤2000 万字符、行 ≤5000、列 ≤64、单元格 ≤20000 字符；单次拖放/文件夹扫描 ≤5000 个文件、
+  // 图片 ≤1000 张（单图字节/像素上限见 tasks-core 的 Tk.IMG_LIMITS：50MB、8000×8000/64MP）。
+  const LIM = { tableChars: 20 * 1000 * 1000, rows: 5000, cols: 64, cell: 20000, dropFiles: 5000, images: (Tk.IMG_LIMITS && Tk.IMG_LIMITS.count) || 1000 };
   const uid = p => `${p}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
   const newSeg = (extra = {}) => ({
@@ -44,7 +48,11 @@
   }
   async function storeFiles(entries) {
     const out = [];
+    const maybeCount = entries.filter(e => Tk.maybeImg(e.file)).length;
+    if (maybeCount > LIM.images) toast(`单次最多导入 ${LIM.images} 张图片，超出 ${maybeCount - LIM.images} 张已忽略`, true);
+    let seen = 0;
     for (const e of entries) {
+      if (Tk.maybeImg(e.file) && ++seen > LIM.images) continue;
       if (!Tk.maybeImg(e.file)) continue;
       const { ok, bad } = await Tk.prepImages([e.file]);
       Tk.imgFail(bad);
@@ -108,20 +116,28 @@
   }
 
   // ---- Excel 表格粘贴（照 Flow 的解析：表头识别提示词/图片名/时长/尺寸/分辨率/模式列）----
+  // 表格解析上限：行 ≤5000、列 ≤64、单元格 ≤20000 字符，超限截断并在 rows.limitHit 里说明（调用方 toast）
   function parseTable(text) {
     text = String(text || '').replace(/\r\n?/g, '\n').replace(/^﻿/, '');
     const first = text.split('\n').find(l => l.trim()) || '', delim = first.includes('\t') ? '\t' : ',';
-    const rows = []; let row = [], cell = '', q = false;
+    const rows = []; let row = [], cell = '', q = false, limitHit = '', capped = false;
+    const addCh = ch => { if (cell.length < LIM.cell) cell += ch; else limitHit = limitHit || `单元格超过 ${LIM.cell} 字符，已截断`; };
+    const pushCell = () => { if (row.length < LIM.cols) row.push(cell); else limitHit = limitHit || `列数超过 ${LIM.cols} 列，超出列已忽略`; cell = ''; };
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-      if (q) { if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; } else cell += ch; }
+      if (q) { if (ch === '"') { if (text[i + 1] === '"') { addCh('"'); i++; } else q = false; } else addCh(ch); }
       else if (ch === '"' && cell === '') q = true;
-      else if (ch === delim) { row.push(cell); cell = ''; }
-      else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ''; }
-      else cell += ch;
+      else if (ch === delim) pushCell();
+      else if (ch === '\n') {
+        pushCell(); rows.push(row); row = [];
+        if (rows.length >= LIM.rows) { limitHit = limitHit || `行数超过 ${LIM.rows} 行，超出部分已忽略`; capped = true; break; }
+      }
+      else addCh(ch);
     }
-    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
-    return rows.filter(r => r.some(c => c.trim() !== ''));
+    if (!capped && (cell !== '' || row.length)) { pushCell(); rows.push(row); }
+    const out = rows.filter(r => r.some(c => c.trim() !== ''));
+    if (limitHit) out.limitHit = limitHit;
+    return out;
   }
   const colKey = h => {
     h = String(h).trim().toLowerCase();
@@ -136,6 +152,8 @@
     return null;
   };
   function importTable(text) {
+    // 表格文本总长上限 2000 万字符，解析前先拒
+    if (String(text || '').length > LIM.tableChars) return toast(`导入内容过大（约 ${(text.length / 1000000).toFixed(1)}MB 文本，上限 20MB），请拆分后再导入`, true);
     const rows = parseTable(text);
     if (!rows.length) return toast('没有可导入的内容', true);
     let map = ['name', 'image', 'prompt', 'duration'];
@@ -170,7 +188,7 @@
     }
     for (const p of order) S.products.push(newProduct(p.name, p.segs));
     save(); render();
-    toast(`已导入 ${order.length} 个任务、${segCount} 个片段` + (missing ? `；${missing} 张图片还没拖进来（拖入后会自动补上）` : ''));
+    toast(`已导入 ${order.length} 个任务、${segCount} 个片段` + (missing ? `；${missing} 张图片还没拖进来（拖入后会自动补上）` : '') + (rows.limitHit ? `；${rows.limitHit}` : ''), !!rows.limitHit);
   }
 
   // ---- 校验与预览 ----
@@ -357,7 +375,9 @@
     inp.accept = 'image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif';
     if (folder) inp.webkitdirectory = true; else inp.multiple = true;
     inp.onchange = () => {
-      const files = [...inp.files].map(f => ({ file: f, path: f.webkitRelativePath || f.name }));
+      const picked = [...inp.files];
+      if (picked.length > LIM.dropFiles) toast(`文件太多：单次最多扫描 ${LIM.dropFiles} 个文件，超出 ${picked.length - LIM.dropFiles} 个已忽略`, true);
+      const files = picked.slice(0, LIM.dropFiles).map(f => ({ file: f, path: f.webkitRelativePath || f.name }));
       inp.remove();
       if (files.length) handler(files);
     };
@@ -365,25 +385,35 @@
     inp.click();
   }
   async function filesFromDrop(dt) {
+    // 文件夹遍历上限：最多收集 LIM.dropFiles 个文件、目录深度 ≤32，超限停止扫描并 toast（防超大目录树卡死页面）
     const out = [];
-    const walk = async (entry, prefix) => {
+    let truncated = false;
+    const walk = async (entry, prefix, depth = 0) => {
       if (!entry) return;
+      if (out.length >= LIM.dropFiles) { truncated = true; return; }
       if (entry.isFile) {
         const f = await new Promise(r => entry.file(r, () => r(null)));
-        if (f) out.push({ file: f, path: prefix + f.name });
+        if (f) { if (out.length < LIM.dropFiles) out.push({ file: f, path: prefix + f.name }); else truncated = true; }
       } else if (entry.isDirectory) {
+        if (depth >= 32) { truncated = true; return; }
         const rd = entry.createReader();
         for (;;) {
           const batch = await new Promise(r => rd.readEntries(r, () => r([])));
           if (!batch.length) break;
-          for (const e of batch) await walk(e, prefix + entry.name + '/');
+          for (const e of batch) { if (out.length >= LIM.dropFiles) { truncated = true; break; } await walk(e, prefix + entry.name + '/', depth + 1); }
+          if (truncated && out.length >= LIM.dropFiles) break;
         }
       }
     };
     const items = [...(dt.items || [])];
     const entries = items.map(it => it.webkitGetAsEntry && it.webkitGetAsEntry()).filter(Boolean);
-    if (entries.length) for (const e of entries) await walk(e, '');
-    else for (const f of dt.files || []) out.push({ file: f, path: f.name });
+    if (entries.length) for (const e of entries) { if (out.length >= LIM.dropFiles) { truncated = true; break; } await walk(e, ''); }
+    else {
+      const files = [...(dt.files || [])];
+      if (files.length > LIM.dropFiles) truncated = true;
+      for (const f of files.slice(0, LIM.dropFiles)) out.push({ file: f, path: f.name });
+    }
+    if (truncated) toast(`文件太多：单次最多扫描 ${LIM.dropFiles} 个文件，超出部分已忽略`, true);
     return out;
   }
 
@@ -490,6 +520,8 @@
         return;
       }
       const text = cd.getData('text/plain') || '';
+      // 粘贴总长上限 2000 万字符，超限直接提示，不做后续 split/解析
+      if (text.length > LIM.tableChars) { e.preventDefault(); e.stopPropagation(); toast('粘贴内容过大（超过 20MB 上限），请拆分后再导入', true); return; }
       const inBox = /^(TEXTAREA|INPUT|SELECT)$/.test(e.target?.tagName || '');
       if (inBox && !(text.includes('\t') && text.trim().split(/\r?\n/).length > 1)) return;
       if (!text.trim() || (!text.includes('\t') && text.trim().split(/\r?\n/).length < 2)) return;

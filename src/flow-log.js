@@ -38,7 +38,17 @@ const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
 const GOOGLE_KEY_RE = /\b(?:AIza[A-Za-z0-9_-]{30,45}|AQ\.[A-Za-z0-9_-]{20,120})\b/g;
 const TOKEN_PREFIX_RE = /\b(?:fbk_[A-Za-z0-9_-]{16,}|bam_[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9._-]+|1\/\/[A-Za-z0-9._-]+)\b/g;
-const SECRET_KV_RE = /(["']?(?:password|passwd|twoFactorCode|otpSecret|totp|api[_-]?key|access[_-]?token|refresh[_-]?token|bridge[_-]?secret|muse[_-]?token|gas[_-]?secret|client[_-]?secret|secret|authorization|cookie)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+const SECRET_KV_RE = /(["']?(?:password|passwd|twoFactorCode|otpSecret|totpCode|totp|otp|api[_-]?key|access[_-]?token|refresh[_-]?token|bridge[_-]?secret|muse[_-]?token|gas[_-]?secret|client[_-]?secret|secret|authorization|cookie)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+// 安全（C15）：邮箱脱敏只留首字母+域名，够定位账号又不把完整邮箱写进可导出的日志文件。
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
+// 安全（C15）：裸 token 路径段（无 scheme 的 host/path、或 URL pathname 里的长随机串，如 Flow 项目 ID）整段遮掉；
+// 普通路径词（signin/challenge/deniedsigninrejected 等纯字母词）保留，否则日志没法排障。
+const isTokenSegment = seg => {
+  let v = seg;
+  try { v = decodeURIComponent(seg); } catch (_) {}
+  return v.length >= 16 && /^[A-Za-z0-9._~+-]+$/.test(v) && /[0-9]/.test(v) && /[A-Za-z]/.test(v);
+};
+const maskTokenSegments = text => String(text).replace(/\/([A-Za-z0-9._~%+-]{16,})/g, (m, seg) => (isTokenSegment(seg) ? '/[REDACTED]' : m));
 
 function toBoundedString(v, maxLen = MAX_REDACT_LEN) {
   if (v == null || v === '') return '';
@@ -70,7 +80,8 @@ function redact(v) {
       const suffix = trailM ? trailM[0] : '';
       try {
         const u = new URL(core);
-        return u.origin + u.pathname + (u.search || u.hash ? '?[REDACTED]' : '') + suffix;
+        // 路径里的 token 段同样遮掉，不能因为去掉了 query 就把项目 ID/token 留在日志里。
+        return u.origin + maskTokenSegments(u.pathname) + (u.search || u.hash ? '?[REDACTED]' : '') + suffix;
       } catch (_) {
         return '[URL]' + suffix;
       }
@@ -80,7 +91,10 @@ function redact(v) {
     .replace(JWT_RE, '[REDACTED]')
     .replace(GOOGLE_KEY_RE, '[REDACTED]')
     .replace(TOKEN_PREFIX_RE, '[REDACTED]')
-    .replace(SECRET_KV_RE, '$1[REDACTED]');
+    .replace(SECRET_KV_RE, '$1[REDACTED]')
+    .replace(EMAIL_RE, (m, d) => m[0] + '***@' + d)
+    // 无 scheme 的裸路径（如 flow.google.com/project/<id>）不在 URL_RE 范围内，单独遮 token 段。
+    .replace(/\/([A-Za-z0-9._~%+-]{16,})/g, (m, seg) => (isTokenSegment(seg) ? '/[REDACTED]' : m));
 }
 
 function safeRecord(e) {
@@ -266,5 +280,5 @@ function createLog(DB, api) {
   };
   return { add, all, text, exportNow, clear, summarize: l => fastSummary(l) };
 }
-root.BAMFlowLog = { createLog, classify, formatLine, summarize, STEPS, CATS };
+root.BAMFlowLog = { createLog, classify, formatLine, summarize, STEPS, CATS, redact };
 })(typeof globalThis === 'object' ? globalThis : this);

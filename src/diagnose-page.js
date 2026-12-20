@@ -1,11 +1,22 @@
 'use strict';
 const $ = id => document.getElementById(id);
+// 安全（C15）：诊断快照会被截图/转发，邮箱只留首字母+域名，URL 路径里的长随机串（项目 ID/token 段）整段遮掉；
+// 普通路径词保留便于排障。所有渲染出口（检查详情/表格/网络/原始 JSON）统一过 maskText。
+const maskEmailText = s => String(s ?? '').replace(/[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, (m, d) => m[0] + '***@' + d);
+const isTokenSegment = seg => {
+  let v = seg;
+  try { v = decodeURIComponent(seg); } catch (_) {}
+  return v.length >= 16 && /^[A-Za-z0-9._~+-]+$/.test(v) && /[0-9]/.test(v) && /[A-Za-z]/.test(v);
+};
+const maskText = s => maskEmailText(String(s ?? ''))
+  .replace(/(\bhttps?:\/\/[^\s?#\"'<>)\]}]+)(?:\?[^\s#\"'<>)\]}]*)?(?:#[^\s\"'<>)\]}]*)?/gi, '$1')
+  .replace(/\/([A-Za-z0-9._~%+-]{16,})/g, (m, seg) => (isTokenSegment(seg) ? '/[REDACTED]' : m));
 const el = (tag, text) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; return e; };
 function check(ok, title, detail) {
   const box = el('div'); box.className = 'check';
   box.append(el('div', ok === true ? '✅' : ok === false ? '❌' : '⚠️'));
   box.firstChild.className = 'mark';
-  const body = el('div'); body.append(el('b', title), el('span', detail)); box.append(body); return box;
+  const body = el('div'); body.append(el('b', title), el('span', maskText(detail))); box.append(body); return box;
 }
 function render(r) {
   if (!r) { $('sub').textContent = '还没有诊断结果。'; return; }
@@ -13,7 +24,7 @@ function render(r) {
   const probes = r.tabs.filter(t => t.probe).map(t => ({ ...t.probe, container: t.container, active: t.active }));
   const project = probes.filter(p => p.page === '项目编辑页');
   const tested = probes.find(p => p.inputTest && p.inputTest.ran);
-  if (r.note) $('sub').textContent += ' · ' + r.note;
+  if (r.note) $('sub').textContent += ' · ' + maskText(r.note);
   const background = r.tabs.filter(t => t.probe && !t.active).map(t => ({ ...t.probe, container: t.container }));
   const slow = background.filter(p => p.timer.actualMs > 1600 || p.animationFramesPerSecond === 0);
   const checks = [];
@@ -55,13 +66,13 @@ function render(r) {
     const p = t.probe || {}; const tr = el('tr');
     [t.container, t.active ? '是' : '否', p.page || '', p.account || '', p.credits ?? '', p.editor ? (p.editor.found ? '✓' : '✗') : '',
       p.generateButton ? (p.generateButton.found ? (p.generateButton.enabled ? '✓可点' : '✓不可点') : '✗') : '', p.settingsButton?.summary || '',
-      p.timer?.actualMs ?? '', p.animationFramesPerSecond ?? '', t.error || (p.unusualActivity ? '异常活动提示' : '')].forEach(v => tr.append(el('td', String(v))));
+      p.timer?.actualMs ?? '', p.animationFramesPerSecond ?? '', t.error || (p.unusualActivity ? '异常活动提示' : '')].forEach(v => tr.append(el('td', maskText(String(v)))));
     rows.push(tr);
   }
   $('tabs').replaceChildren(...rows);
   const items = (n.items || []).filter(i => i.rpc || i.upBytes).slice(-25).map(i => `${i.at} ${i.container} ${i.method} ${i.path}${i.rpc ? ' rpc=' + i.rpc : ''} ${i.upBytes ? '↑' + i.upBytes + 'B ' : ''}${i.bytes}B ${i.ok === null ? '读取中' : i.ok ? '✓' : '✗ ' + (i.error || '')}${i.mediaWord ? ' [含media]' : ''}`);
-  $('net').replaceChildren(el('pre', items.join('\n') || '（无）'));
-  $('raw').textContent = JSON.stringify(r, null, 1);
+  $('net').replaceChildren(el('pre', maskText(items.join('\n')) || '（无）'));
+  $('raw').textContent = maskText(JSON.stringify(r, null, 1));
 }
 async function load() { try { render((await browser.storage.local.get('bam_flow_diagnose')).bam_flow_diagnose); } catch (e) { $('sub').textContent = '读取失败：' + e.message; } }
 load(); setInterval(load, 3000);

@@ -71,8 +71,11 @@
 
   const GOOGLE_SSO_ROOTS = new Set(['google.com', 'youtube.com', 'gmail.com']);
   function doesTabMatchEntryUrl(tabUrl, entryUrl) {
-    if (!entryUrl) return /^https?:\/\//i.test(String(tabUrl || ''));
-    if (!/^https?:\/\//i.test(String(tabUrl || ''))) return false;
+    // 只允许 https：http 页面上填入的密码可被网络中间人窃听/篡改页面窃取，一律拒绝。
+    // 条目 URL 为空时此处仅判断页面是否 https，是否填入由 frame 内弹确认决定（见 fillTab）。
+    if (!/^https:\/\//i.test(String(tabUrl || ''))) return false;
+    if (!entryUrl) return true;
+    if (!/^https:\/\//i.test(String(entryUrl || ''))) return false;
     const tRoot = getEtldPlusOne(tabUrl);
     const eRoot = getEtldPlusOne(entryUrl);
     if (!tRoot || !eRoot) return false;
@@ -84,10 +87,28 @@
   // Self-contained universal single-button autofill engine (serialized via .toString() into frame & exported for unit tests).
   // NEVER reference outer lexical bindings inside universalFillInFrame!
   function universalFillInFrame(payload, docOverride) {
-    const { username = '', password = '', totpCode = '' } = payload || {};
+    const { username = '', password = '', totpCode = '', expectedHostname = '', confirmEmptyUrl = false } = payload || {};
     const doc = docOverride || (typeof document !== 'undefined' ? document : null);
     if (!doc) return { filledUser: false, filledPass: false, filledTotp: false };
     const win = doc.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+    // 注入后、扫描/填入任何字段前，先在 frame 内复核当前页面：必须是 https 且 hostname
+    // 与后台注入时预期的完全一致。后台的域名检查与 executeScript 之间页面可能已跳转
+    // （TOCTOU），子 frame 也可能与主 frame 不同域，只信后台检查可被绕过，故此处再验一次。
+    // expectedHostname 缺失时 fail-closed 不填，避免旧调用路径无校验填入。
+    const frameLoc = doc.location || win.location || null;
+    const frameHost = String(frameLoc?.hostname || '').toLowerCase().replace(/\.+$/, '');
+    const frameProto = String(frameLoc?.protocol || '').toLowerCase();
+    const expectedHost = String(expectedHostname || '').toLowerCase().replace(/\.+$/, '');
+    if (!expectedHost || frameProto !== 'https:' || frameHost !== expectedHost) {
+      return { filledUser: false, filledPass: false, filledTotp: false, blocked: true };
+    }
+    if (confirmEmptyUrl) {
+      // 条目未填登录网址时无域名可比对，必须由用户当场确认并看清当前域名才填入，
+      // 防止在钓鱼/误开页面上一键把密码送出去。confirm 不可用时同样不填。
+      const ok = typeof win.confirm === 'function'
+        && win.confirm('该账号未填写登录网址，确认将账号密码填入当前域名 ' + frameHost + ' 吗？');
+      if (!ok) return { filledUser: false, filledPass: false, filledTotp: false, cancelled: true };
+    }
     const computeStyle = typeof win.getComputedStyle === 'function'
       ? el => win.getComputedStyle(el)
       : (typeof getComputedStyle === 'function' ? el => getComputedStyle(el) : el => el?.style || {});
@@ -379,11 +400,13 @@
     let bestPassScore = -1;
     for (const m of metas) {
       if (splitSet.has(m.el) || m.el === otpInput) continue;
+      // new-password 是注册/改密时设置新密码的字段，把现有密码填进去既无用又可能被
+      // 页面当作新密码提交或被脚本读取，一律跳过（只填 current-password/普通密码框）。
+      if (m.ac.includes('new-password')) continue;
       if (m.type !== 'password' && !m.ac.includes('current-password')) continue;
       if (/honeypot|hp[-_]|bot[-_]?trap|fake[-_]?pass/.test(m.metaLower)) continue;
       let score = 20;
       if (m.ac.includes('current-password')) score += 50;
-      else if (m.ac.includes('new-password')) score += 15;
       if (/\b(pass|password|passwd|pwd)\b|密码|密碼|mật\s*khẩu/.test(m.metaLower)) score += 30;
       if (m.el.form) score += 10;
       if (score > bestPassScore) {
@@ -467,7 +490,9 @@
       let inputDispatched = false;
       if (typeof InpEv === 'function') {
         try {
-          el.dispatchEvent(new InpEv('input', { data: next, inputType: 'insertText', bubbles: true, cancelable: false, composed: true }));
+          // data 置空：页面脚本可监听 input 事件读 e.data，带完整值等于把密码广播给页面；
+          // 受控组件靠 value+change/input 事件本身更新，不依赖 data 内容。
+          el.dispatchEvent(new InpEv('input', { data: '', inputType: 'insertText', bubbles: true, cancelable: false, composed: true }));
           inputDispatched = true;
         } catch (_) {}
       }
@@ -2080,7 +2105,12 @@
 
       if (op === 'getEntrySecret') {
         if (!currentDoc || currentDoc.session.isDestroyed()) throw Error('密码库已锁定');
-        const det = K.readEntrySecretDetail(currentDoc, String(msg.uuid || ''));
+        // 只返回明确请求的那一条：uuid 必填且须与读出的条目一致，禁止空 uuid
+        // 命中 UUID 为空的异常条目，也绝不附带其他条目/全库数据。
+        const wantUuid = String(msg.uuid || '').trim();
+        if (!wantUuid) throw Error('未指定要读取的密码条目');
+        const det = K.readEntrySecretDetail(currentDoc, wantUuid);
+        if (!det || det.uuid !== wantUuid) throw Error('未找到该密码条目');
         const tw = await computeTotpWindow(det.otpSecret);
         return { entry: det, ...tw };
       }
@@ -2295,11 +2325,12 @@
         if (fmt === 'csv') {
           throw Error('已停用 CSV 格式导出，请导出加密 .kdbx 文件');
         }
-        const baseLeaf = (cfg.fileName || '密码库').replace(/\.(kdbx|csv|xml)$/i, '');
+        // 明文 XML 导出已停用（全部密码明文落盘风险过大），与 CSV 一样直接拒绝；
+        // 底层 exportToKeePass2Xml 也已改为抛错，双层封堵旧 UI/旧调用。
         if (fmt === 'xml') {
-          const xmlText = K.exportToKeePass2Xml(currentDoc);
-          return { format: 'xml', fileName: `${baseLeaf}-KeePass2.xml`, mime: 'application/xml;charset=utf-8', text: xmlText };
+          throw Error('已停用明文 XML 导出，请导出加密 .kdbx 文件');
         }
+        const baseLeaf = (cfg.fileName || '密码库').replace(/\.(kdbx|csv|xml)$/i, '');
         const bytes = await K.saveKdbxDocumentToBytes(currentDoc);
         const b64 = K.bytesToB64(bytes);
         if (msg.savePath) {
@@ -2518,20 +2549,44 @@
 
       if (op === 'fillTab') {
         if (!currentDoc || currentDoc.session.isDestroyed()) throw Error('密码库已锁定');
-        const cid = String(msg.containerId || '');
-        const det = K.readEntrySecretDetail(currentDoc, String(msg.uuid || ''));
+        const cid = String(msg.containerId || '').trim();
+        const uuid = String(msg.uuid || '').trim();
+        if (!cid || !uuid) throw Error('未指定要填入的账号与容器');
+        // 校验 uuid↔container 绑定：凭据只能填进其绑定容器内的标签页，防止调用方
+        // 传任意 uuid+containerId 把 A 账号密码填进 B 容器（跨账号串填/钓鱼）。
+        // 绑定判定复用现有 1:1 匹配（含 containerUid/containerId/containerNo 及旧数据
+        // 名称/邮箱回退），未绑定或绑定到其他容器一律中止。
+        const containers = await listContainers();
+        const dbSnap = K.inspectDatabase(currentDoc);
+        const entryHit = dbSnap.entries.find(e => e.uuid === uuid);
+        if (!entryHit) throw Error('未找到该密码条目');
+        if (entryHit.entryKind === 'api') throw Error('API 密钥条目不能自动填入网页');
+        const { matchedByEntryUuid } = matchEntriesToLiveContainers(dbSnap.entries, containers, getFlowEmailMap());
+        const boundContainer = matchedByEntryUuid.get(uuid);
+        if (!boundContainer || boundContainer.id !== cid) {
+          throw Error('该账号未绑定到当前容器，已中止自动填入（请先在密码库中完成绑定）');
+        }
+        const det = K.readEntrySecretDetail(currentDoc, uuid);
         const entryUrl = normalizeEntryHttpUrl(det.url);
+        // 条目网址为 http 时拒绝明文填入，也不自动打开 http 登录页。
+        if (entryUrl && /^http:\/\//i.test(entryUrl)) {
+          throw Error('该账号登录网址为 http 明文地址，为保护凭据安全已拒绝自动填入，请改为 https 后重试');
+        }
 
         const tabs = await api.tabs.query({ cookieStoreId: cid, ...(msg.win != null ? { windowId: msg.win } : {}) }).catch(() => []);
         let targetTab = entryUrl
           ? (tabs.find(t => t.active && doesTabMatchEntryUrl(t.url, entryUrl))
             || tabs.find(t => doesTabMatchEntryUrl(t.url, entryUrl))
             || null)
-          : (tabs.find(t => t.active && /^https?:\/\//i.test(t.url || '')) || null);
+          : (tabs.find(t => t.active && /^https:\/\//i.test(t.url || '')) || null);
         let openedNewTab = false;
 
         if (!targetTab) {
           if (!entryUrl) {
+            // 当前页是 http 时明确告知是明文拒绝，而非笼统的未找到登录页。
+            if (tabs.some(t => t.active && /^http:\/\//i.test(t.url || ''))) {
+              throw Error('当前网页为 http 明文地址，为保护凭据安全已拒绝自动填入，请切换到 https 登录页后重试');
+            }
             throw Error('该账号当前未停留在可填入的登录网页（且未填写登录网址），请先切换到目标登录页后再点「自动填入」');
           }
           targetTab = await api.tabs.create({
@@ -2547,7 +2602,7 @@
               const curTab = await api.tabs.get(targetTab.id).catch(() => null);
               if (curTab) {
                 targetTab = curTab;
-                if (curTab.status === 'complete' && /^https?:\/\//i.test(curTab.url || entryUrl)) {
+                if (curTab.status === 'complete' && /^https:\/\//i.test(curTab.url || entryUrl)) {
                   await new Promise(r => setTimeout(r, 150));
                   break;
                 }
@@ -2570,16 +2625,30 @@
           const latestTab = await api.tabs.get(targetTab.id).catch(() => null);
           if (latestTab) targetTab = latestTab;
         }
-        if (entryUrl && targetTab?.url && !doesTabMatchEntryUrl(targetTab.url, entryUrl)) {
+        // 注入前最后复核：目标页必须是 https（http 明文一律拒绝），且与条目域名匹配。
+        if (!/^https:\/\//i.test(targetTab?.url || '')) {
+          throw Error('目标网页不是 https 地址，为保护凭据安全已拒绝自动填入');
+        }
+        if (entryUrl && !doesTabMatchEntryUrl(targetTab.url, entryUrl)) {
           throw Error('目标网页已跳转到其他域名，为保护凭据安全已中止自动填入');
         }
 
-        const payloadJson = JSON.stringify({
-          username: det.username || '',
-          password: det.password || '',
-          totpCode
-        });
-        const scriptCode = `(${universalFillInFrame.toString()})(${payloadJson})`;
+        // 每个 frame 单独生成注入代码：expectedHostname 为该 frame 预期域名，
+        // frame 内会再验 https+hostname（防检查后跳转/子 frame 串域）；
+        // 条目 URL 为空时 confirmEmptyUrl=true，frame 内弹确认并显示当前域名。
+        const buildScriptCode = frameHostname => {
+          const payloadJson = JSON.stringify({
+            username: det.username || '',
+            password: det.password || '',
+            totpCode,
+            expectedHostname: frameHostname,
+            confirmEmptyUrl: !entryUrl
+          });
+          return `(${universalFillInFrame.toString()})(${payloadJson})`;
+        };
+        let targetHostname = '';
+        try { targetHostname = new URL(targetTab.url).hostname; } catch (_) {}
+        const scriptCode = buildScriptCode(targetHostname);
 
         let fillRes = { filledUser: false, filledPass: false, filledTotp: false };
         try {
@@ -2590,7 +2659,8 @@
         }
 
         // Only if main frame (frameId: 0) found nothing, check same-eTLD+1 https: child iframes (blocks cross-origin ad iframes!)
-        if (!fillRes.filledUser && !fillRes.filledPass && !fillRes.filledTotp && typeof api.webNavigation?.getAllFrames === 'function') {
+        // 主 frame 已被域名校验拦截或用户在确认框点了取消时，不再转去子 frame 填入，避免绕过拦截/取消。
+        if (!fillRes.filledUser && !fillRes.filledPass && !fillRes.filledTotp && !fillRes.blocked && !fillRes.cancelled && typeof api.webNavigation?.getAllFrames === 'function') {
           const allowedRoots = new Set(
             [getEtldPlusOne(targetTab?.url || ''), getEtldPlusOne(entryUrl)].filter(Boolean)
           );
@@ -2600,7 +2670,9 @@
               if (!f || !(f.frameId > 0) || !/^https:\/\//i.test(f.url || '')) continue;
               const fRoot = getEtldPlusOne(f.url);
               if (!fRoot || !allowedRoots.has(fRoot)) continue;
-              const subOut = await api.tabs.executeScript(targetTab.id, { frameId: f.frameId, code: scriptCode }).catch(() => null);
+              let frameHostname = '';
+              try { frameHostname = new URL(f.url).hostname; } catch (_) { continue; }
+              const subOut = await api.tabs.executeScript(targetTab.id, { frameId: f.frameId, code: buildScriptCode(frameHostname) }).catch(() => null);
               if (Array.isArray(subOut) && subOut[0] && (subOut[0].filledUser || subOut[0].filledPass || subOut[0].filledTotp)) {
                 fillRes = subOut[0];
                 break;
@@ -2613,7 +2685,10 @@
           openedNewTab,
           filledUser: Boolean(fillRes.filledUser),
           filledPass: Boolean(fillRes.filledPass),
-          filledTotp: Boolean(fillRes.filledTotp)
+          filledTotp: Boolean(fillRes.filledTotp),
+          // 透传拦截/取消状态，UI 可据此提示而非误报「未检测到输入框」。
+          blocked: Boolean(fillRes.blocked),
+          cancelled: Boolean(fillRes.cancelled)
         };
       }
 

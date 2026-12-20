@@ -10,20 +10,53 @@
     v = v.slice(0, 60).replace(/[\s.]+$/g, '');
     return v || fallback;
   };
-  const pad = (n, w) => String(n).padStart(w, '0');
+  const pad = (n, w) => String(clampInt(n, 0, 999999)).padStart(w, '0');
+  // 安全整数钳制：文件名里的序号/版本等数字字段防 Infinity/NaN/超大值撑爆路径（I8/I9/I10）。
+  const clampInt = (n, lo = 0, hi = 999999) => {
+    const v = Math.floor(Number(n));
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : lo;
+  };
   // Download path (relative to the downloads folder). Old tasks (no product) keep the old rule.
   // Folder inside Firefox's download folder ("下载"); set in 设置 → 任务. Nested folders allowed (a/b).
-  const folderOf = f => String(f || '').split(/[\\/]+/).map(x => safe(x, '')).filter(Boolean).join('/') || 'FlowVideos';
+  // 文件夹：逐段清洗（..、绝对路径、盘符段都被 safe 吃掉），深度≤4、总长≤160（I8/I9/I10）。
+  const folderOf = f => {
+    const parts = String(f || '').split(/[\\/]+/).map(x => safe(x, '')).filter(Boolean).slice(0, 4);
+    let out = '';
+    for (const part of parts) {
+      const next = out ? out + '/' + part : part;
+      if (next.length > 160) break;
+      out = next;
+    }
+    return out || 'FlowVideos';
+  };
+  // 最终相对下载路径校验/清洗：供 Dola/RH/Colab/Vids 落盘前统一调用。
+  // 拒绝绝对路径与 .. 段（逐段清洗后自然消失），深度≤6、总长≤220，保留名逐段处理。
+  const safePath = (rel, fallback = 'FlowVideos/video.mp4') => {
+    const rawParts = String(rel || '').split(/[\\/]+/).filter(x => x && x !== '.' && x !== '..');
+    const parts = rawParts.slice(0, 6).map((x, i) => {
+      const isFile = i === rawParts.length - 1 || i === 5;
+      const ext = isFile ? ((/\.[A-Za-z0-9]{1,8}$/.exec(x) || [''])[0]) : '';
+      const stem = ext ? x.slice(0, -ext.length) : x;
+      return safe(stem, isFile ? 'video' : '') + ext.toLowerCase();
+    }).filter(Boolean);
+    let out = parts.join('/');
+    if (out.length > 220) {
+      const ext = (/\.[A-Za-z0-9]{1,8}$/.exec(out) || [''])[0];
+      out = out.slice(0, 220 - ext.length).replace(/[\s.]+$/g, '') + ext;
+    }
+    return out || fallback;
+  };
   // mode 'task': one folder per task inside the batch folder (FlowVideos/批次/21/21-1.mp4); default: one folder per batch.
   function taskFilename(t, folder, mode) {
     const top = folderOf(folder);
-    const sub = mode === 'task' && t.productId ? '/' + safe(t.productName, '任务' + (t.productNo || 1)) : '';
-    const v = (t.version || 1) > 1 ? `_v${t.version}` : ''; // a regenerated video keeps the folder and gets a version suffix
+    const sub = mode === 'task' && t.productId ? '/' + safe(t.productName, '任务' + clampInt(t.productNo, 1)) : '';
+    const ver = clampInt(t.version, 1, 9999); const v = ver > 1 ? `_v${ver}` : ''; // a regenerated video keeps the folder and gets a version suffix
     // one batch = one folder; the product number, name and segment tell the files apart
     // New tasks carry a segment name (e.g. 21-1 → 21-1.mp4); tasks from older versions keep their old file names.
-    if (t.productId && (t.segmentName || t.outputName)) return `${top}/${safe(t.batchName)}${sub}/${safe(t.outputName || t.segmentName).replace(/\.mp4$/i, '')}${(t.copy || 1) > 1 ? '_' + t.copy : ''}${v}.mp4`;
-    if (t.productId) return `${top}/${safe(t.batchName)}${sub}/${pad(t.productNo || 1, 3)}_${safe(t.productName)}_段${pad(t.segNo || 1, 2)}${(t.copy || 1) > 1 ? '_' + t.copy : ''}${v}.mp4`;
-    return `${top}/${safe(t.batchName)}/${safe(pad(t.imageNo, 3), '000')}_${safe(t.imageStem)}_${safe(t.copy, '1')}${v}.mp4`;
+    const copy = clampInt(t.copy, 1, 999);
+    if (t.productId && (t.segmentName || t.outputName)) return safePath(`${top}/${safe(t.batchName)}${sub}/${safe(t.outputName || t.segmentName).replace(/\.mp4$/i, '')}${copy > 1 ? '_' + copy : ''}${v}.mp4`);
+    if (t.productId) return safePath(`${top}/${safe(t.batchName)}${sub}/${pad(t.productNo || 1, 3)}_${safe(t.productName)}_段${pad(t.segNo || 1, 2)}${copy > 1 ? '_' + copy : ''}${v}.mp4`);
+    return safePath(`${top}/${safe(t.batchName)}/${pad(t.imageNo, 3)}_${safe(t.imageStem)}_${copy}${v}.mp4`);
   }
   // Tasks that are versions of the same video: same product + segment + copy (old tasks: same batch + picture number + copy).
   const sameSlot = (a, b) => a.productId ? (a.productId === b.productId && (a.segNo || 1) === (b.segNo || 1) && (a.copy || 1) === (b.copy || 1))
@@ -122,5 +155,5 @@
     });
     return out;
   }
-  root.BAMFlowPlan = { safe, folderOf, taskFilename, expandProducts, sameSlot, nextVersion, expandRedo };
+  root.BAMFlowPlan = { safe, folderOf, safePath, clampInt, taskFilename, expandProducts, sameSlot, nextVersion, expandRedo };
 })(typeof window !== 'undefined' ? window : globalThis);

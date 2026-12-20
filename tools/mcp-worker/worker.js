@@ -516,17 +516,14 @@ const ALLOWED_OAUTH_REDIRECT_HOSTS = new Set([
   'cursor.sh',
   'cursor.com',
   'vscode.dev',
-  'github.dev'
+  'github.dev',
+  'www.cursor.com',
+  'auth.openai.com'
 ]);
-const ALLOWED_OAUTH_REDIRECT_SUFFIXES = [
-  '.openai.com',
-  '.anthropic.com',
-  '.meta.com',
-  '.fb.com',
-  '.facebook.com',
-  '.google.com',
-  '.cloudflare.com'
-];
+// 安全修复（L7）：不再按可托管子域后缀放行重定向（如 *.google.com / *.cloudflare.com
+// 下任意用户可托管页面都能接走授权码），只允许下方精确主机名单 + 本机回环。
+// 主流 MCP 客户端（ChatGPT / Claude / Cursor / VS Code）均在名单内；新客户端需在此登记精确主机。
+const ALLOWED_OAUTH_REDIRECT_SUFFIXES = [];
 
 function isValidOAuthRedirectUri(rawUri, selfHost = '') {
   if (!rawUri) return false;
@@ -642,7 +639,8 @@ async function verifyJwtLike(secret, token) {
   try {
     const pad = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const data = JSON.parse(atob(pad));
-    if (data.exp && Date.now() > data.exp) return null;
+    // 安全修复（L17）：exp 缺失或非数字一律拒绝，避免无过期令牌长期有效。
+    if (!Number.isFinite(Number(data.exp)) || Date.now() > Number(data.exp)) return null;
     return data;
   } catch (_) {
     return null;
@@ -652,30 +650,35 @@ async function verifyJwtLike(secret, token) {
 async function resolveMuseAuth(request, env) {
   const auth = request.headers.get('Authorization') || '';
   const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  if (!m) return { ok: false, roomName: '', isOwner: false };
+  if (!m) return { ok: false, roomName: '', isOwner: false, kind: 'none', canPublishUpdate: false };
   const token = m[1].trim();
   const apiToken = String(env.MUSE_API_TOKEN || '').trim();
   const bridgeSecret = String(env.BRIDGE_SECRET || '').trim();
   const releasePubToken = String(env.RELEASE_PUBLISH_TOKEN || '').trim();
   const singleTenantOnly = String(env.SINGLE_TENANT_ONLY || '').trim() === '1';
-  const isOwner = Boolean(
+  // 安全修复（L1/L15）：区分凭据种类。owner = 网关主密钥；release = 仅发布更新的
+  // RELEASE_PUBLISH_TOKEN（不再等同 owner）；self = 多租户自备 fbk 密钥；
+  // oauth = 委托令牌（只允许 MCP 工具路由）。路由层按 kind/isOwner 收口。
+  const ownerMatch = Boolean(
     (apiToken && await timingSafeSecretEq(token, apiToken)) ||
-    (bridgeSecret && await timingSafeSecretEq(token, bridgeSecret)) ||
-    (releasePubToken && await timingSafeSecretEq(token, releasePubToken))
+    (bridgeSecret && await timingSafeSecretEq(token, bridgeSecret))
   );
-  if (!singleTenantOnly && isSelfProvisionedKey(token)) {
-    return { ok: true, roomName: await deriveRoomName(token), isOwner };
+  if (ownerMatch) {
+    return { ok: true, roomName: isSelfProvisionedKey(token) ? await deriveRoomName(token) : 'singleton', isOwner: true, kind: 'owner', canPublishUpdate: true };
   }
-  if (isOwner) {
-    return { ok: true, roomName: isSelfProvisionedKey(token) ? await deriveRoomName(token) : 'singleton', isOwner: true };
+  if (releasePubToken && await timingSafeSecretEq(token, releasePubToken)) {
+    return { ok: true, roomName: 'singleton', isOwner: false, kind: 'release', canPublishUpdate: true };
+  }
+  if (!singleTenantOnly && isSelfProvisionedKey(token)) {
+    return { ok: true, roomName: await deriveRoomName(token), isOwner: false, kind: 'self', canPublishUpdate: false };
   }
   const oauthSecret = await resolveOAuthSecret(env);
   const claims = await verifyJwtLike(oauthSecret, token);
   if (claims && claims.scope === 'mcp') {
     const rm = isValidRoomName(claims.room) ? claims.room : 'singleton';
-    return { ok: true, roomName: rm, isOwner: false };
+    return { ok: true, roomName: rm, isOwner: false, kind: 'oauth', canPublishUpdate: false };
   }
-  return { ok: false, roomName: '', isOwner: false };
+  return { ok: false, roomName: '', isOwner: false, kind: 'none', canPublishUpdate: false };
 }
 
 async function resolveBridgeAuth(request, env) {
@@ -686,19 +689,34 @@ async function resolveBridgeAuth(request, env) {
   const singleTenantOnly = String(env.SINGLE_TENANT_ONLY || '').trim() === '1';
   const bridgeSecret = String(env.BRIDGE_SECRET || '').trim();
   const apiToken = String(env.MUSE_API_TOKEN || '').trim();
-  if (!singleTenantOnly && isSelfProvisionedKey(token)) {
-    return { ok: true, roomName: await deriveRoomName(token) };
-  }
   if ((bridgeSecret && await timingSafeSecretEq(token, bridgeSecret)) || (apiToken && await timingSafeSecretEq(token, apiToken))) {
-    return { ok: true, roomName: isSelfProvisionedKey(token) ? await deriveRoomName(token) : 'singleton' };
+    return { ok: true, roomName: isSelfProvisionedKey(token) ? await deriveRoomName(token) : 'singleton', isOwner: true, kind: 'owner' };
   }
-  return { ok: false, roomName: '' };
+  if (!singleTenantOnly && isSelfProvisionedKey(token)) {
+    return { ok: true, roomName: await deriveRoomName(token), isOwner: false, kind: 'self' };
+  }
+  return { ok: false, roomName: '', isOwner: false, kind: 'none' };
 }
 
-function withRoomHeader(request, roomName) {
+function withRoomHeader(request, roomName, auth = null) {
   const headers = new Headers(request.headers);
   headers.set('X-Flow-Room', roomName || 'singleton');
+  // 安全修复（L1）：把已校验的凭据种类传给 Durable Object，DO 内据此收口
+  // VideoKit 密钥读写与 singleton 同步；调用方自带同名头已在入口剥离。
+  headers.set('X-Flow-Owner', auth?.isOwner ? '1' : '0');
+  headers.set('X-Flow-Auth-Kind', auth?.kind || 'none');
   return new Request(request, { headers });
+}
+
+const VK_KEY_FIELDS = ['groq_keys', 'gladia_keys', 'deepgram_keys', 'gemini_keys', 'gemini_tts_keys', 'elevenlabs_keys'];
+function maskVkKeyList(arr) {
+  return (Array.isArray(arr) ? arr.map(k => (String(k).length > 8 ? `${String(k).slice(0, 4)}••••${String(k).slice(-4)}` : '••••')) : []);
+}
+function maskVkData(data) {
+  if (!data || typeof data !== 'object') return data;
+  const out = { ...data };
+  for (const k of VK_KEY_FIELDS) if (Array.isArray(out[k])) out[k] = maskVkKeyList(out[k]);
+  return out;
 }
 
 // Stream sourceUrl -> Google Drive resumable uploadUrl in 8 MiB chunks AND Cloudflare R2 / Built-in SQLite Cloud Store
@@ -1120,7 +1138,7 @@ export class FlowBrowserHub {
   }
 
   dispatchToBridge(method, path, query = {}, body = {}, timeoutMs = 25000) {
-    const id = `rpc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const id = `rpc_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`; // 安全修复（L17）：随机标识统一走 crypto
     const reqObj = { id, method, path, query, body, source: 'muse' };
 
     // If home PC is currently offline and this is a batch/long-task submission, persist in offline queue!
@@ -1204,7 +1222,7 @@ export class FlowBrowserHub {
     this.saveKv('liveAiDocs', JSON.stringify(clean));
   }
 
-  async callMcpTool(name, args = {}, originUrl = 'https://internal', roomName = 'singleton') {
+  async callMcpTool(name, args = {}, originUrl = 'https://internal', roomName = 'singleton', auth = null) {
     const liveDocs = this.getLiveAiDocs();
     switch (name) {
       case 'bam_get_status': {
@@ -1268,7 +1286,7 @@ export class FlowBrowserHub {
         const vkUrl = new URL(`${originUrl}/videokit?format=json`);
         const res = await this.handleVideoKitHub(new Request(vkUrl.toString(), {
           method: 'GET',
-          headers: { 'X-Flow-Room': roomName || 'singleton' }
+          headers: { 'X-Flow-Room': roomName || 'singleton', 'X-Flow-Owner': auth?.isOwner ? '1' : '0', 'X-Flow-Auth-Kind': auth?.kind || 'none' }
         }), vkUrl);
         const data = await res.json();
         const maskList = (arr) => (Array.isArray(arr) ? arr.map(k => (String(k).length > 8 ? `${String(k).slice(0, 4)}••••${String(k).slice(-4)}` : '••••')) : []);
@@ -1297,7 +1315,9 @@ export class FlowBrowserHub {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-Flow-Room': roomName || 'singleton'
+            'X-Flow-Room': roomName || 'singleton',
+            'X-Flow-Owner': auth?.isOwner ? '1' : '0',
+            'X-Flow-Auth-Kind': auth?.kind || 'none'
           },
           body: JSON.stringify(args || {})
         });
@@ -1319,7 +1339,7 @@ export class FlowBrowserHub {
     }
   }
 
-  async handleJsonRpcOne(msg, originUrl = 'https://internal', roomName = 'singleton') {
+  async handleJsonRpcOne(msg, originUrl = 'https://internal', roomName = 'singleton', auth = null) {
     if (!msg || typeof msg !== 'object') {
       return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
     }
@@ -1392,7 +1412,7 @@ export class FlowBrowserHub {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         try {
-          const out = await this.callMcpTool(toolName, toolArgs, originUrl, roomName);
+          const out = await this.callMcpTool(toolName, toolArgs, originUrl, roomName, auth);
           return {
             jsonrpc: '2.0',
             id,
@@ -1423,6 +1443,9 @@ export class FlowBrowserHub {
     const VK_PROJ_PREFIX = 'vk_proj_';
     const MAX_VK_PROJECT_BYTES = 8 * 1024 * 1024;
     const roomName = request.headers.get('X-Flow-Room') || 'singleton';
+    // 安全修复（L1/L14）：非 owner（OAuth 委托 / 多租户自备密钥）读密钥池只给掩码、
+    // 写密钥字段直接拒绝；向 singleton 同步工程 blob 也只许 owner，防跨租户覆盖/删除。
+    const vkIsOwner = request.headers.get('X-Flow-Owner') === '1';
     const nowIso = () => new Date().toISOString();
     const DEFAULT_VK = {
       version: 1,
@@ -1453,7 +1476,7 @@ export class FlowBrowserHub {
       const key = VK_PROJ_PREFIX + projId.toLowerCase();
       if (op === 'put') this.saveKv(key, jsonStr);
       else if (op === 'del') this.deleteKv(key);
-      if (roomName !== 'singleton' && this.env?.FLOW_HUB) {
+      if (vkIsOwner && roomName !== 'singleton' && this.env?.FLOW_HUB) {
         try {
           const singletonStub = this.env.FLOW_HUB.get(this.env.FLOW_HUB.idFromName('singleton'));
           await singletonStub.fetch(new Request('https://internal/_internal/vk-project', {
@@ -1550,7 +1573,8 @@ export class FlowBrowserHub {
     };
 
     if (request.method === 'GET') {
-      const data = loadVk();
+      const rawData = loadVk();
+      const data = vkIsOwner ? rawData : maskVkData(rawData);
       return jsonResp({
         ok: true,
         kv_bound: true,
@@ -1568,12 +1592,16 @@ export class FlowBrowserHub {
         const body = await readBoundedJson(request, MAX_RPC_JSON_BYTES);
         const current = loadVk();
         const action = String(body.action || '').trim();
+        if (!vkIsOwner && VK_KEY_FIELDS.some(k => body[k] !== undefined)) {
+          return jsonResp({ ok: false, error: 'Forbidden: VideoKit API Key 池读写需要网关主密钥（owner），委托令牌只能查看掩码摘要' }, 403);
+        }
 
         if (action === 'publish_project') {
           const meta = (body.project && typeof body.project === 'object') ? { ...body.project, ...body } : body;
           const rawProjData = body.projectData !== undefined ? body.projectData : body.project?.projectData;
           const { parsed, serialized } = parseInlineProjectData(rawProjData);
-          const id = /^[0-9a-f]{32,64}$/i.test(String(meta.id || '').trim())
+          // 安全修复（L14）：非 owner 的工程 id 一律服务端生成，防猜测/复用他人 id 覆盖工程。
+          const id = (vkIsOwner && /^[0-9a-f]{32,64}$/i.test(String(meta.id || '').trim()))
             ? String(meta.id).trim().toLowerCase()
             : randomHex32();
           await syncProjectBlob('put', id, serialized);
@@ -1601,7 +1629,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: saved.projects,
             daily_projects: saved.daily_projects,
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -1620,7 +1648,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: saved.projects,
             daily_projects: saved.daily_projects,
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -1652,7 +1680,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: saved.projects,
             daily_projects: saved.daily_projects,
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -1670,7 +1698,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: [],
             daily_projects: [],
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -1694,7 +1722,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: saved.projects,
             daily_projects: saved.daily_projects,
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -1722,7 +1750,7 @@ export class FlowBrowserHub {
             updated_at: saved.updated_at,
             projects: saved.projects,
             daily_projects: saved.daily_projects,
-            data: saved
+            data: vkIsOwner ? saved : maskVkData(saved)
           });
         }
 
@@ -2079,6 +2107,7 @@ export class FlowBrowserHub {
     if (path === '/mcp') {
       const sessionId = request.headers.get('Mcp-Session-Id') || crypto.randomUUID();
       const roomHdr = request.headers.get('X-Flow-Room') || 'singleton';
+      const mcpAuth = { isOwner: request.headers.get('X-Flow-Owner') === '1', kind: request.headers.get('X-Flow-Auth-Kind') || 'none' };
       if (request.method === 'DELETE') {
         return new Response(null, { status: 204, headers: corsHeaders() });
       }
@@ -2099,11 +2128,11 @@ export class FlowBrowserHub {
         }
         if (!payload || typeof payload !== 'object') return jsonResp({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
         if (Array.isArray(payload)) {
-          const results = (await Promise.all(payload.map(m => this.handleJsonRpcOne(m, url.origin, roomHdr)))).filter(Boolean);
+          const results = (await Promise.all(payload.map(m => this.handleJsonRpcOne(m, url.origin, roomHdr, mcpAuth)))).filter(Boolean);
           if (!results.length) return new Response(null, { status: 202, headers: { 'Mcp-Session-Id': sessionId, ...corsHeaders() } });
           return jsonResp(results, 200, { 'Mcp-Session-Id': sessionId });
         }
-        const single = await this.handleJsonRpcOne(payload, url.origin, roomHdr);
+        const single = await this.handleJsonRpcOne(payload, url.origin, roomHdr, mcpAuth);
         if (!single) return new Response(null, { status: 202, headers: { 'Mcp-Session-Id': sessionId, ...corsHeaders() } });
         return jsonResp(single, 200, { 'Mcp-Session-Id': sessionId });
       }
@@ -2191,6 +2220,8 @@ export default {
     const cleanHeaders = new Headers(origRequest.headers);
     cleanHeaders.delete('X-Flow-Internal');
     cleanHeaders.delete('X-Flow-Room');
+    cleanHeaders.delete('X-Flow-Owner');
+    cleanHeaders.delete('X-Flow-Auth-Kind');
     let request = new Request(origRequest, { headers: cleanHeaders });
     let url = new URL(request.url);
     const origin = url.origin;
@@ -2256,16 +2287,21 @@ export default {
         registration_endpoint: `${origin}/oauth/register`,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code'],
-        code_challenge_methods_supported: ['S256', 'plain'],
+        code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none', 'client_secret_post']
       });
     }
     if (path === '/oauth/register' && request.method === 'POST') {
       const reg = await request.json().catch(() => ({}));
+      // 安全修复（L7）：动态注册时即校验 redirect_uris，不登记任意回调地址。
+      const regUris = Array.isArray(reg.redirect_uris) ? reg.redirect_uris : [];
+      if (regUris.some(u => !isValidOAuthRedirectUri(u, url.hostname))) {
+        return jsonResp({ error: 'invalid_redirect_uri', error_description: 'redirect_uris contains a disallowed URI' }, 400, {}, false);
+      }
       return jsonResp({
         client_id: `muse_client_${crypto.randomUUID().slice(0, 8)}`,
         client_name: reg.client_name || 'Remote MCP Client',
-        redirect_uris: reg.redirect_uris || [],
+        redirect_uris: regUris,
         grant_types: ['authorization_code'],
         response_types: ['code'],
         token_endpoint_auth_method: 'none'
@@ -2278,7 +2314,8 @@ export default {
       }
       const challenge = url.searchParams.get('code_challenge') || '';
       const method = url.searchParams.get('code_challenge_method') || 'S256';
-      if (!challenge || challenge.length < 32 || (method !== 'S256' && method !== 'plain')) {
+      // 安全修复（L7）：只许 S256，拒绝 plain（verifier 明文即 challenge，无保护）。
+      if (!challenge || challenge.length < 32 || method !== 'S256') {
         return jsonResp({ ok: false, error: 'invalid_request', error_description: 'PKCE code_challenge is required' }, 400, {}, false);
       }
       let targetHost = '';
@@ -2405,8 +2442,10 @@ export default {
         return jsonResp({ error: 'invalid_grant', error_description: 'PKCE challenge missing' }, 400, {}, false);
       }
       const verifier = String(params.code_verifier || '');
-      const computed = claims.method === 'plain' ? verifier : await sha256Base64Url(verifier);
-      if (!verifier || computed !== claims.challenge) return jsonResp({ error: 'invalid_grant', error_description: 'PKCE mismatch' }, 400, {}, false);
+      if (claims.method !== 'S256') return jsonResp({ error: 'invalid_grant', error_description: 'PKCE method not allowed' }, 400, {}, false);
+      const computed = await sha256Base64Url(verifier);
+      // 安全修复（L17）：PKCE 比较改恒定时间。
+      if (!verifier || !timingSafeEq(computed, String(claims.challenge))) return jsonResp({ error: 'invalid_grant', error_description: 'PKCE mismatch' }, 400, {}, false);
       if (env.FLOW_HUB) {
         const oauthStub = env.FLOW_HUB.get(env.FLOW_HUB.idFromName('__sys_oauth__'));
         const consumed = await oauthStub.fetch(new Request('https://internal/_internal/consume-jti', {
@@ -2454,7 +2493,7 @@ export default {
         return jsonResp({ ok: false, error: 'API 密钥校验失败' }, 401, {}, false);
       }
       const stub = env.FLOW_HUB.get(env.FLOW_HUB.idFromName(auth.roomName));
-      const resp = await stub.fetch(withRoomHeader(request, auth.roomName));
+      const resp = await stub.fetch(withRoomHeader(request, auth.roomName, auth));
       const hdrs = new Headers(resp.headers);
       hdrs.delete('Access-Control-Allow-Origin');
       hdrs.delete('Access-Control-Allow-Methods');
@@ -2559,12 +2598,31 @@ loadConfig();
           { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` }
         );
       }
+      // 安全修复（L1/L15）：OAuth 委托令牌只允许 MCP 工具路由；RELEASE_PUBLISH_TOKEN
+      // 只允许软件更新 PUT/POST；软件更新发布要求 owner 或专用发布令牌。
+      if (auth.kind === 'oauth' && path !== '/mcp') {
+        return jsonResp({ ok: false, error: 'Forbidden: OAuth delegated token may only use the MCP tool route' }, 403);
+      }
+      if (auth.kind === 'release' && !(path === '/api/v1/software-update' && (request.method === 'PUT' || request.method === 'POST'))) {
+        return jsonResp({ ok: false, error: 'Forbidden: release publish token may only publish software updates' }, 403);
+      }
       if (path === '/api/v1/software-update' && (request.method === 'PUT' || request.method === 'POST')) {
+        if (!auth.canPublishUpdate) {
+          return jsonResp({ ok: false, error: 'Forbidden: only gateway owner can publish software updates' }, 403);
+        }
         const reqUrl = request.url;
         const reqMethod = request.method;
         const baseHeaders = new Headers(request.headers);
-        if (baseHeaders.get('x-update-public-only') === '1' && !auth.isOwner) {
+        baseHeaders.set('X-Flow-Owner', auth.isOwner ? '1' : '0');
+        baseHeaders.set('X-Flow-Auth-Kind', auth.kind || 'none');
+        // RELEASE_PUBLISH_TOKEN 的本职就是发布（含公开渠道），故 public-only 对它放行；
+        // 它仍不能访问任何其他 owner 接口（上方 kind 路由已收口）。
+        if (baseHeaders.get('x-update-public-only') === '1' && !auth.isOwner && auth.kind !== 'release') {
           return jsonResp({ ok: false, error: 'Forbidden: only gateway owner can publish public release updates' }, 403);
+        }
+        // 安全修复（I19）：整包入内存前先按 Content-Length 拦截超大包（上限 64 MiB）。
+        if (Number(baseHeaders.get('content-length') || 0) > 64 * 1024 * 1024) {
+          return jsonResp({ ok: false, error: '更新包过大（上限 64 MiB）' }, 413);
         }
         const makeRoomHeaders = (rm) => {
           const h = new Headers(baseHeaders);
@@ -2572,7 +2630,10 @@ loadConfig();
           return h;
         };
         const bodyBuf = await request.arrayBuffer();
-        const publicOnly = auth.isOwner && baseHeaders.get('x-update-public-only') === '1';
+        if (bodyBuf.byteLength > 64 * 1024 * 1024) {
+          return jsonResp({ ok: false, error: '更新包过大（上限 64 MiB）' }, 413);
+        }
+        const publicOnly = (auth.isOwner || auth.kind === 'release') && baseHeaders.get('x-update-public-only') === '1';
         const targetRoom = publicOnly ? '__public_release__' : auth.roomName;
         const stub = env.FLOW_HUB.get(env.FLOW_HUB.idFromName(targetRoom));
         const primaryResp = await stub.fetch(new Request(reqUrl, {
@@ -2593,7 +2654,7 @@ loadConfig();
         return primaryResp;
       }
       const stub = env.FLOW_HUB.get(env.FLOW_HUB.idFromName(auth.roomName));
-      return stub.fetch(withRoomHeader(request, auth.roomName));
+      return stub.fetch(withRoomHeader(request, auth.roomName, auth));
     }
 
     return jsonResp({ ok: false, error: 'Not found' }, 404);

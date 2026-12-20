@@ -201,6 +201,11 @@
           if (popped.name === closeName) break;
         }
       } else if (m[3] !== undefined) {
+        // 元素深度上限（stack 含根哨兵，故当前元素深度 = stack.length）：
+        // 正常 KeePass 结构约 6 层加分组嵌套，64 层足够；超限直接报错，
+        // 防恶意深嵌套 XML 撑爆内存，并保证后续递归序列化/遍历的栈深度有界。
+        const maxDepth = Number(C.MAX_XML_DEPTH) > 0 ? Number(C.MAX_XML_DEPTH) : 64;
+        if (stack.length > maxDepth) throw Error('KeePass XML 嵌套深度超过安全上限');
         const elNode = {
           type: 'el',
           name: m[3],
@@ -492,6 +497,8 @@
       const kdfSalt = randBytes(32);
 
       let kdfDictBytes;
+      // 注意：这里是已有文档保存时的回退值（kdfInfo 缺失的旧/异常文档），保持 16MiB 不变，
+      // 不因新建库默认值提升而静默改变已有库的 KDF 参数；新建库默认值见 createNewKdbxDocument。
       const kdfInfo = doc.kdfInfo || {
         kind: 'argon2',
         kdfUuid: C.UUID_KDF_ARGON2ID,
@@ -511,6 +518,7 @@
           { type: 0x05, name: 'R', value: rounds }
         ]);
       } else {
+        // 已有库保存沿用其原 memoryBytes；仅当原参数缺失/为 0 时回退 16MiB，不做参数升级。
         const memBytes = Math.max(1024 * 1024, Number(kdfInfo.memoryBytes) || (16 * 1024 * 1024));
         const iters = Math.max(1, Number(kdfInfo.iterations) || 2);
         const lanes = Math.max(1, Number(kdfInfo.parallelism) || 1);
@@ -865,7 +873,9 @@
       kdfInfo: {
         kind: 'argon2',
         kdfUuid: C.UUID_KDF_ARGON2ID,
-        memoryBytes: 16 * 1024 * 1024,
+        // 仅新建库采用 OWASP 推荐的 Argon2id 参数 m=19MiB、t=2、p=1（原 16MiB 略低于推荐值）；
+        // 已有库打开后保存仍沿用其原参数，见 saveKdbxDocumentToBytes，不受此处影响。
+        memoryBytes: 19 * 1024 * 1024,
         iterations: 2,
         parallelism: 1,
         version: 0x13,
@@ -2156,30 +2166,12 @@
     throw Error('已停用 CSV 格式导出，请导出加密 .kdbx 文件');
   }
 
-  function exportToKeePass2Xml(doc) {
-    // Standard KeePass 2.x XML (2.x) export: ISO-8601 UTC timestamps + plaintext ProtectInMemory="True" values
-    function renderNode(node) {
-      if (node.type === 'text') return encodeXmlText(node.value);
-      if (isProtectedValueEl(node)) {
-        const plain = node._secret ? doc.session.unmaskString(node._secret) : getElText(node);
-        return plain
-          ? `<Value ProtectInMemory="True">${encodeXmlText(plain)}</Value>`
-          : '<Value ProtectInMemory="True"/>';
-      }
-      if (TIME_TAG_NAMES.has(node.name)) {
-        const ms = parseKdbxTimeMs(getElText(node));
-        const iso = ms ? new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') : '2026-01-01T00:00:00Z';
-        return `<${node.name}>${iso}</${node.name}>`;
-      }
-      const attrStr = (node.attrs || []).map(a => ` ${a.k}="${encodeXmlAttr(a.v)}"`).join('');
-      if (!node.children || !node.children.length) return `<${node.name}${attrStr}/>`;
-      let inner = '';
-      for (const ch of node.children) inner += renderNode(ch);
-      return `<${node.name}${attrStr}>${inner}</${node.name}>`;
-    }
-    return '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n' + renderNode(doc.tree);
+  function exportToKeePass2Xml() {
+    // 已停用明文 XML 导出：该格式会把全部密码/OTP 以明文写出（ProtectInMemory 仅为标记，
+    // 并非加密），一旦文件外泄即全库失守。保留函数名是为了让旧 UI 调用得到明确报错而非
+    // TypeError；请改导出加密 .kdbx。导入明文 XML 不受影响。
+    throw Error('已停用明文 XML 导出，请导出加密 .kdbx 文件');
   }
-
   root.BAMKeePassKdbx = {
     bytesToB64,
     newKeePassUuid,

@@ -310,6 +310,8 @@
     const fileName = el('span', 'muted small cfg-file', '还没有选择文件');
     file.onchange = async () => {
       const f = file.files[0]; if (!f) return;
+      // 安全（I17）：读文件前先查大小，超 64MiB 直接拒绝，避免把超大文件整段读进内存（与后台导入上限一致）。
+      if (f.size > 64 * 1024 * 1024) { toast('文件过大：超过 64MiB 上限，已拒绝导入', true); file.value = ''; return; }
       fileText = await f.text(); fileName.textContent = f.name; fileName.classList.remove('muted');
       if (optionalPwOnPlainCk) pwField.hidden = isPlainCkJson(fileText);
     };

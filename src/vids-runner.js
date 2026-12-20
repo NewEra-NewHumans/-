@@ -8,11 +8,17 @@
   const MIN_VIDEO_BYTES = 100 * 1024; // 小于 100KB 不是完整视频（多半是错误页）
   const GEN_TIMEOUT_MS = 15 * 60 * 1000;
   const PHASE_LIMIT = { prepare: 300000, clickGenerate: 60000, status: 30000, insert: 60000, exportMp4: 120000, probe: 30000, diagnose: 30000 };
+  const MAX_BLOB_BYTES = 300 * 1024 * 1024; // I7：blob 整段 base64 入后台上限 300MB，超限保留浏览器原下载不读入
+  // I6：MP4 文件头校验（ftyp box），防把错误页/其他文件当视频认领
+  const isMp4Head = bytes => !!bytes && bytes.length >= 12
+    && String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) === 'ftyp';
+  const safeRel = name => (root.BAMFlowPlan?.safePath ? root.BAMFlowPlan.safePath(name) : String(name || 'video.mp4').replace(/\\/g, '/').split('/').filter(x => x && x !== '..').join('/'));
 
   function createVidsRunner(api) {
     const tabsByAccount = new Map(); // cookieStoreId -> tabId（失败时保留，方便「网页」查看；成功后关闭）
     const claimedDownloads = new Set();
-    const sniffed = new Map(); // tabId -> [video/mp4 响应 URL]（导出下载捕获不到时的兜底）
+    const sniffed = new Map(); // tabId -> [{url, at}]（I6：只认导出动作之后嗅探到的）
+    const exportMarks = new Map(); // tabId -> 导出开始时间戳
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const workerTabs = () => (root.BAMFlowWorkerTabs = root.BAMFlowWorkerTabs || new Set());
 
@@ -25,7 +31,7 @@
           const ct = (d.responseHeaders || []).find(h => /^content-type$/i.test(h.name))?.value || '';
           if (/^video\/mp4/i.test(ct) || /\.mp4(\?|$)/i.test(d.url) || /videoplayback/i.test(d.url)) {
             const list = sniffed.get(d.tabId) || [];
-            if (!list.includes(d.url)) list.push(d.url);
+            if (!list.some(x => x.url === d.url)) list.push({ url: d.url, at: Date.now() });
             sniffed.set(d.tabId, list.slice(-8));
           }
         }, { urls: ['https://docs.google.com/*', 'https://*.googlevideo.com/*', 'https://*.googleusercontent.com/*'] }, ['responseHeaders']);
@@ -33,6 +39,15 @@
     }
 
     async function inject(tabId, phase, extra = {}) {
+      // I14：注入前校验标签域名，只往 docs.google.com/videos 注入；
+      // 登录跳转页（accounts.google.com）仅允许 probe/prepare/status 读状态报「未登录」，不注入操作脚本。
+      const tab = await api.tabs.get(tabId).catch(() => null);
+      const url = tab?.url || '';
+      const isVids = /^https:\/\/docs\.google\.com\/videos(\/|\?|#|$)/.test(url);
+      const isLogin = /^https:\/\/accounts\.google\.com\//.test(url);
+      if (!isVids && !(isLogin && ['probe', 'prepare', 'status'].includes(phase))) {
+        throw Error('工作标签不在 Google Vids 页面，已停止注入');
+      }
       const limit = PHASE_LIMIT[phase] ?? 60000;
       const state = { step: 0 };
       const run = injectNow(tabId, phase, extra, state);
@@ -113,6 +128,7 @@
       if (id != null) {
         workerTabs().delete(id);
         sniffed.delete(id);
+        exportMarks.delete(id);
         await api.tabs.remove(id).catch(() => {});
       }
     }
@@ -140,7 +156,22 @@
       return t.id;
     }
 
+    // I6：https 直链落盘前 Range 读前 16 字节验 MP4 ftyp 头；读不到头（需登录态等）不误杀，
+    // 明确读到且不是 ftyp 才拒绝认领。
+    async function verifyMp4Url(url) {
+      try {
+        const r = await fetch(url, { headers: { Range: 'bytes=0-15' }, credentials: 'omit', signal: AbortSignal.timeout(15000) });
+        if (!r.ok && r.status !== 206) return null;
+        const buf = new Uint8Array(await r.arrayBuffer());
+        return isMp4Head(buf.subarray(0, 16));
+      } catch (_) { return null; }
+    }
     async function downloadOnce(url, filename, cookieStoreId) {
+      filename = safeRel(filename);
+      if (/^https:/.test(url || '')) {
+        const headOk = await verifyMp4Url(url);
+        if (headOk === false) return { ok: false, error: '下载地址返回的不是 MP4 视频（文件头校验失败），未认领' };
+      }
       let id;
       try {
         id = await api.downloads.download({ url, filename, cookieStoreId, conflictAction: 'uniquify', saveAs: false });
@@ -150,7 +181,8 @@
         const [d] = await api.downloads.search({ id }).catch(() => []);
         if (d && d.state === 'complete') {
           const bytes = d.fileSize || d.bytesReceived || 0;
-          if (!/^video\//i.test(d.mime || '') && !/application\/octet-stream/i.test(d.mime || '') && !/\.mp4$/i.test(d.filename || '')) {
+          // I6：MIME 不再短路放行——video/* 直接过，octet-stream 必须同时是 .mp4 文件名
+          if (!/^video\//i.test(d.mime || '') && !(/application\/octet-stream/i.test(d.mime || '') && /\.mp4$/i.test(d.filename || ''))) {
             await api.downloads.removeFile(id).catch(() => {}); await api.downloads.erase({ id }).catch(() => {});
             return { ok: false, error: `下载到的不是视频（${d.mime || '未知类型'}），已删除` };
           }
@@ -158,17 +190,22 @@
             await api.downloads.removeFile(id).catch(() => {}); await api.downloads.erase({ id }).catch(() => {});
             return { ok: false, error: `下载的文件只有 ${bytes} 字节，不是完整视频` };
           }
-          return { ok: true, file: d.filename, bytes, downloadId: id };
+          claimedDownloads.delete(id); return { ok: true, file: d.filename, bytes, downloadId: id };
         }
-        if (d && d.state === 'interrupted') { await api.downloads.erase({ id }).catch(() => {}); return { ok: false, error: '下载中断：' + d.error }; }
+        if (d && d.state === 'interrupted') { claimedDownloads.delete(id); await api.downloads.erase({ id }).catch(() => {}); return { ok: false, error: '下载中断：' + d.error }; }
         await sleep(1000);
       }
+      claimedDownloads.delete(id);
       await api.downloads.cancel(id).catch(() => {});
       return { ok: false, error: '下载超过 10 分钟未完成' };
     }
     // 把页面自己触发的下载改名落盘：https 直链取消原下载后按任务名重下；
     // blob 读出字节再存；都失败就保留原文件（名字不对但视频在）。
     async function adoptDownload(item, filename, cookieStoreId, tabId) {
+      try { return await adoptDownloadInner(item, filename, cookieStoreId, tabId); }
+      finally { claimedDownloads.delete(item.id); } // I23：认领记录终态清理
+    }
+    async function adoptDownloadInner(item, filename, cookieStoreId, tabId) {
       if (/^https:/.test(item.url || '')) {
         await api.downloads.cancel(item.id).catch(() => {});
         await api.downloads.removeFile(item.id).catch(() => {});
@@ -182,15 +219,20 @@
             const resp = await W.fetch(url);
             if (!resp.ok) return { error: 'HTTP ' + resp.status };
             const blob = await resp.blob();
+            if (blob.size > ${'300 * 1024 * 1024'}) return { error: 'blob 超过 300MB 上限', tooBig: true, size: blob.size };
+            const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+            if (!(head.length >= 12 && String.fromCharCode(head[4], head[5], head[6], head[7]) === 'ftyp')) return { error: 'blob 不是 MP4（文件头校验失败）' };
             const dataUrl = await new Promise((ok, fail) => { const fr = new W.FileReader();
               fr.addEventListener('load', () => ok(String(fr.result))); fr.addEventListener('error', () => fail(new Error('FileReader 失败'))); fr.readAsDataURL(blob); });
             return { b64: dataUrl.slice(dataUrl.indexOf(',') + 1) };
           } catch (e) { return { error: String(e && e.message || e) }; }
         })();` }).catch(e => [{ error: String(e.message || e) }]);
-        if (res?.b64) {
+        if (res?.tooBig) {
+          // I7：超限不读入后台，保留浏览器自己的原下载（下方等待完成路径），不取消不删除
+        } else if (res?.b64 && res.b64.length <= MAX_BLOB_BYTES * 1.4) {
           const bin = atob(res.b64), bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          if (bytes.byteLength >= MIN_VIDEO_BYTES) {
+          if (bytes.byteLength >= MIN_VIDEO_BYTES && isMp4Head(bytes.subarray(0, 16))) {
             const url = URL.createObjectURL(new Blob([bytes], { type: 'video/mp4' }));
             const r = await downloadOnce(url, filename, cookieStoreId);
             setTimeout(() => URL.revokeObjectURL(url), 60000);
@@ -304,10 +346,22 @@
 
         onStage('导出 MP4');
         const started = Date.now();
+        exportMarks.set(tab.id, started); // I6：嗅探兜底只认此刻之后的响应
         const seen = [];
         const onCreated = item => {
-          if (seen.length || Date.parse(item.startTime) < started - 2000 || claimedDownloads.has(item.id)) return;
-          if (item.cookieStoreId && item.cookieStoreId !== cookieStoreId) return;
+          // I5 联合匹配：容器必须一致（缺失不放行）+ 时间窗 + 来源信号（referrer/域名/blob/文件名）
+          // 未知来源下载直接忽略：不认领、不取消、不删除，绝不碰用户自己的下载。
+          if (seen.length || claimedDownloads.has(item.id)) return;
+          const t0 = Date.parse(item.startTime);
+          if (!Number.isFinite(t0) || t0 < started - 2000 || t0 > started + 180000) return;
+          if (!item.cookieStoreId || item.cookieStoreId !== cookieStoreId) return;
+          const url = item.url || '', ref = item.referrer || '';
+          const fromVids = /^https:\/\/docs\.google\.com\//.test(ref)
+            || /^https:\/\/([^/]+\.)?(googlevideo|googleusercontent)\.com\//.test(url)
+            || /^https:\/\/docs\.google\.com\//.test(url)
+            || (/^blob:https:\/\/docs\.google\.com\//.test(url));
+          const looksVideo = /\.mp4(\?|$)/i.test(url) || /\.mp4$/i.test(item.filename || '') || /^video\//i.test(item.mime || '');
+          if (!fromVids && !looksVideo) return;
           claimedDownloads.add(item.id);
           seen.push(item);
         };
@@ -339,7 +393,8 @@
           dl = await adoptDownload(seen[0], filename, cookieStoreId, tab.id);
         }
         if (!dl?.ok) {
-          const urls = (sniffed.get(tab.id) || []).slice().reverse();
+          const mark = exportMarks.get(tab.id) || started;
+          const urls = (sniffed.get(tab.id) || []).filter(x => x.at >= mark).map(x => x.url).reverse();
           for (const u of urls) {
             log('warn', 'Vids 导出下载没捕获到，改用嗅探到的 MP4 地址直下');
             dl = await downloadOnce(u, filename, cookieStoreId);
@@ -354,6 +409,9 @@
         return { ok: true, file: dl.file, bytes: dl.bytes, downloadId: dl.downloadId, keptName: !!dl.keptName, docUrl, clicked: true };
       } catch (e) {
         return fail('执行', e.message || String(e), { code: clicked ? 'uncertain' : 'prepare', clicked, uncertain: clicked });
+      } finally {
+        // I23：任务终态清理嗅探/导出标记，防跨任务串用旧 URL
+        if (tab) { sniffed.delete(tab.id); exportMarks.delete(tab.id); }
       }
     }
 

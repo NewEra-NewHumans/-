@@ -663,7 +663,10 @@ function refreshUpdateBadge(){
  browser.runtime.sendMessage({type:'bam.museBridge',op:'state'}).then(r=>{if(r?.ok)syncUpdateBadge(r.data?.softwareUpdate);}).catch(()=>{});
 }
 // Non-async listener (F13 gate): explicitly returns undefined so Firefox MV2 sendMessage is never hijacked.
-browser.runtime.onMessage.addListener(m=>{
+// 来源校验：只接受本扩展后台/扩展页广播（id 须为本扩展且 url 为扩展页前缀；内容脚本 url 是网页地址会被挡）。
+// 个别版本后台广播可能不带 url，此时靠 id 放行。
+browser.runtime.onMessage.addListener((m,sender)=>{
+ if(!sender||sender.id!==browser.runtime.id||(sender.url&&!String(sender.url).startsWith(browser.runtime.getURL(''))))return undefined;
  if(m?.event==='bam.changed'&&(m.win===null||m.win===win))scheduleRefresh();
  if(m?.event==='bam.muse.changed')refreshUpdateBadge();
  if(m?.event==='bam.keepass.changed'){

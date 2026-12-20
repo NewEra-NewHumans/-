@@ -11,6 +11,14 @@
   Tk.stem = n => String(n || '').replace(/\.[^.]+$/, '');
   Tk.newKey = () => Math.random().toString(36).slice(2, 10);
   Tk.plat = id => id === 'runninghub' ? {id, name:'RunningHub'} : id === 'colab' ? {id, name:'Colab'} : window.BAMPlatforms.get(id || 'flow');
+  // 扩展页消息来源校验：只接受本扩展后台/扩展页发来的广播。内容脚本的 sender.id 同样是本扩展 id，
+  // 但 sender.url 是网页地址，必须再验 url 前缀；后台页 url 为 moz-extension://<id>/_generated_background_page.html，
+  // 同样以 runtime.getURL('') 开头。个别浏览器版本后台广播可能不带 url，此时靠 id 校验放行（网页/其他扩展 id 不符）。
+  Tk.fromSelf = sender => !!sender && sender.id === browser.runtime.id
+    && (!sender.url || String(sender.url).startsWith(browser.runtime.getURL('')));
+  // 导入防 DoS 上限（阈值宽松，正常批量几百张图不受影响）：单次图片 ≤1000 张、单图 ≤50MB、
+  // 单边 ≤8000px 且总像素 ≤64MP（8000×8000）。超限逐张进 bad 列表并 toast，不静默崩溃。
+  Tk.IMG_LIMITS = { count: 1000, bytes: 50 * 1024 * 1024, dim: 8000, pixels: 64 * 1000 * 1000 };
   // ---- 参考图统一识别与转码（Flow / Dola / RunningHub / Colab 共用） ----
   // 不再只看文件类型 / 后缀：按文件头识别真实格式。从网页、微信、QQ、截图工具拖进来的图常常没有类型或后缀不对，
   // 以前会被当成「不是图片」而提示「请放入图片」。AVIF / TIFF / SVG / ICO / JFIF 等生成端读不了的格式，
@@ -31,6 +39,63 @@
     return '';
   };
   const MIME = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif', tiff: 'image/tiff', ico: 'image/x-icon', svg: 'image/svg+xml' };
+  const dimsTooBig = (w, h) => w > Tk.IMG_LIMITS.dim || h > Tk.IMG_LIMITS.dim || w * h > Tk.IMG_LIMITS.pixels;
+  const tooBigMsg = (w, h) => `图片尺寸过大（${w}×${h}，上限 8000×8000 / 6400 万像素）`;
+  // 不解码先读文件头里的宽高：PNG/JPG/WebP/BMP 直通路径不走 toPng 解码，靠这里挡住
+  // 「小文件声明超大画布」的像素炸弹。解析不出来返回 null 放行（不误伤），解码路径还有 toPng 复检。
+  const headerDims = async (f, kind) => {
+    try {
+      const b = new Uint8Array(await f.slice(0, kind === 'jpg' ? 262144 : kind === 'svg' ? 4096 : 64).arrayBuffer());
+      const be32 = o => (b[o] * 16777216 + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3]) >>> 0;
+      const le16 = o => b[o] | (b[o + 1] << 8);
+      const le32 = o => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
+      if (kind === 'png' && b.length >= 24) return [be32(16), be32(20)];
+      if (kind === 'gif' && b.length >= 10) return [le16(6), le16(8)];
+      if (kind === 'bmp' && b.length >= 26) return [Math.abs(le32(18)), Math.abs(le32(22))];
+      if (kind === 'webp' && b.length >= 30) {
+        const tag = String.fromCharCode(...b.subarray(12, 16));
+        if (tag === 'VP8X') return [1 + (b[24] | (b[25] << 8) | (b[26] << 16)), 1 + (b[27] | (b[28] << 8) | (b[29] << 16))];
+        if (tag === 'VP8L') return [1 + (((b[22] & 0x3F) << 8) | b[21]), 1 + (((b[24] & 0x0F) << 10) | (b[23] << 2) | ((b[22] & 0xC0) >> 6))];
+        if (tag === 'VP8 ') return [le16(26) & 0x3FFF, le16(28) & 0x3FFF];
+        return null;
+      }
+      if (kind === 'jpg') {
+        // 逐个跳过 JPEG 段找 SOF（C0~CF 除 C4/C8/CC）：段结构 FF 标记 长度(2) 精度(1) 高(2) 宽(2)
+        for (let i = 2; i + 9 < b.length;) {
+          if (b[i] !== 0xFF) { i++; continue; }
+          const m = b[i + 1];
+          if (m === 0xD9 || m === 0xDA) break;
+          if (m === 0x01 || (m >= 0xD0 && m <= 0xD8)) { i += 2; continue; }
+          const len = (b[i + 2] << 8) | b[i + 3];
+          if (len < 2) break;
+          if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+            return [((b[i + 7] << 8) | b[i + 8]), ((b[i + 5] << 8) | b[i + 6])];
+          }
+          i += 2 + len;
+        }
+        return null;
+      }
+      if (kind === 'svg') {
+        const head = new TextDecoder().decode(b);
+        const tag = /<svg\b[^>]*>/i.exec(head)?.[0] || '';
+        const w = parseFloat(/\bwidth\s*=\s*["']?([\d.]+)/i.exec(tag)?.[1]);
+        const h = parseFloat(/\bheight\s*=\s*["']?([\d.]+)/i.exec(tag)?.[1]);
+        return w > 0 && h > 0 ? [Math.ceil(w), Math.ceil(h)] : null;
+      }
+    } catch (_) {}
+    return null;
+  };
+  // 单图导入上限检查（字节 + 文件头像素），返回拒绝原因或 ''。htmlImport 等绕过 prepImages 的路径也用它。
+  Tk.imgTooBig = async f => {
+    if (!f) return '';
+    if (f.size > Tk.IMG_LIMITS.bytes) return `图片过大（${(f.size / 1048576).toFixed(1)}MB，上限 50MB）`;
+    const kind = await sniffImg(f).catch(() => '');
+    if (kind) {
+      const d = await headerDims(f, kind);
+      if (d && d[0] > 0 && d[1] > 0 && dimsTooBig(d[0], d[1])) return tooBigMsg(d[0], d[1]);
+    }
+    return '';
+  };
   const toPng = async (blob, name) => {
     let w = 0, h = 0, src;
     try { src = await createImageBitmap(blob); w = src.width; h = src.height; }
@@ -40,6 +105,8 @@
       finally { setTimeout(() => URL.revokeObjectURL(url), 5000); }
     }
     if (!w || !h) throw Error('decode');
+    // 解码后复检像素上限（文件头没声明尺寸的格式如 TIFF/AVIF/无尺寸 SVG 靠这里挡），超限不建超大 canvas
+    if (dimsTooBig(w, h)) { try { src.close?.(); } catch (_) {} throw Error(tooBigMsg(w, h)); }
     const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(src, 0, 0, w, h);
     try { src.close?.(); } catch (_) {}
     const out = await new Promise(res => c.toBlob(res, 'image/png'));
@@ -49,12 +116,25 @@
   // 返回 { ok: [可直接上传的 File], bad: ['文件名（原因）'] }
   Tk.prepImages = async (files, opts = {}) => {
     const ok = [], bad = [];
-    for (const f of [...(files || [])]) {
+    let list = [...(files || [])];
+    // 单次数量上限 1000 张：超出部分明确报给用户（bad 列表），不静默丢弃也不全量解码
+    if (list.length > Tk.IMG_LIMITS.count) {
+      bad.push(`其余 ${list.length - Tk.IMG_LIMITS.count} 个文件（单次最多导入 ${Tk.IMG_LIMITS.count} 张图片，超出部分已忽略）`);
+      list = list.slice(0, Tk.IMG_LIMITS.count);
+    }
+    for (const f of list) {
       if (!f || !Tk.maybeImg(f)) continue;
       const name = f.name || 'image';
       try {
         if (!f.size) { bad.push(`${name}（空文件）`); continue; }
+        // 单图字节上限 50MB：解析/解码前先拒
+        if (f.size > Tk.IMG_LIMITS.bytes) { bad.push(`${name}（图片过大 ${(f.size / 1048576).toFixed(1)}MB，上限 50MB）`); continue; }
         const kind = await sniffImg(f);
+        // 文件头像素上限 8000×8000 / 64MP：直通格式不解码，靠文件头挡像素炸弹（HEIC 无文件头尺寸，靠字节上限）
+        if (kind && kind !== 'heic') {
+          const d = await headerDims(f, kind);
+          if (d && d[0] > 0 && d[1] > 0 && dimsTooBig(d[0], d[1])) { bad.push(`${name}（${tooBigMsg(d[0], d[1])}）`); continue; }
+        }
         if (kind === 'heic' && opts.heic) { ok.push(f.type ? f : new File([f], Tk.stem(name) + '.heic', { type: 'image/heic' })); continue; }
         if (kind === 'heic') { bad.push(`${name}（HEIC 苹果照片格式，请先导出为 JPG/PNG）`); continue; }
         if (['png', 'jpg', 'webp', 'bmp'].includes(kind)) {
@@ -64,8 +144,8 @@
         }
         if (kind || /^image\//.test(f.type || '')) { ok.push(await toPng(kind ? new Blob([f], { type: MIME[kind] }) : f, name)); continue; }
         // 没有文件头特征：最后再试一次让浏览器直接解码
-        try { ok.push(await toPng(f, name)); } catch (_) { bad.push(`${name}（不是图片）`); }
-      } catch (_) { bad.push(`${name}（无法读取，图片可能已损坏）`); }
+        try { ok.push(await toPng(f, name)); } catch (e) { bad.push(/过大/.test(e?.message || '') ? `${name}（${e.message}）` : `${name}（不是图片）`); }
+      } catch (e) { bad.push(/过大/.test(e?.message || '') ? `${name}（${e.message}）` : `${name}（无法读取，图片可能已损坏）`); }
     }
     return { ok, bad };
   };

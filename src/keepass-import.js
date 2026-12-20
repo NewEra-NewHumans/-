@@ -24,10 +24,21 @@
   const utf8Enc = new TextEncoder();
   const utf8Dec = new TextDecoder('utf-8');
   const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  const MAX_ARGON2_KIB = 2 * 1024 * 1024; // 2 GiB safety ceiling
+  // KDF 参数来自未校验的库文件头，恶意库可借超大参数在解锁前耗尽内存/CPU，故设硬上限（C11）。
+  // 阈值依据：KeePassXC 默认 Argon2 约 64MiB、t=3（乘积 192MiB·轮）；乘积上限取 1GiB·轮，
+  // 约为默认的 5.3 倍，仍允许 256MiB/t=4、512MiB/t=2、1GiB/t=1 等强参数正常库打开。
+  const MAX_ARGON2_KIB = 1024 * 1024; // 单次内存上限 1 GiB（与乘积上限一致，t>=1 时更严者生效）
   const MAX_ARGON2_ITERS = 100;
   const MAX_ARGON2_LANES = 64;
-  const MAX_AES_KDF_ROUNDS = 20000000;
+  const MAX_ARGON2_WORK_KIB_ITERS = 1024 * 1024; // 内存(KiB)×迭代乘积上限，防「大内存×多轮」叠加 DoS
+  // AES-KDF 常见量级约 60 万轮；上限取其 10 倍。deriveAesKdf 是同步循环，
+  // 按本实现约 6 万轮/15ms 估算，600 万轮约阻塞 1.5 秒，再高即属异常参数。
+  const MAX_AES_KDF_ROUNDS = 6000000;
+  // gunzip 输出上限：正常库内层 XML 远小于此；防 zip bomb 解压后撑爆内存（C12）。
+  const MAX_GUNZIP_BYTES = 128 * 1024 * 1024;
+  // XML 嵌套深度上限：正常 KeePass 结构约 6 层（KeePassFile>Root>Group>Entry>String>Value，
+  // 分组嵌套再逐层加），64 层足够且可防深嵌套撑爆栈/内存（C12）。
+  const MAX_XML_DEPTH = 64;
 
   function toU8(v, copy = false) {
     if (!v) return new Uint8Array(0);
@@ -126,23 +137,56 @@
     return new Uint8Array(await subtle().sign('HMAC', k, data));
   }
 
-  async function gunzipBytes(compressed) {
+  // maxBytes 仅供测试注入小上限，生产调用一律用默认 128MB。
+  async function gunzipBytes(compressed, maxBytes = MAX_GUNZIP_BYTES) {
+    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0
+      ? Math.floor(Number(maxBytes))
+      : MAX_GUNZIP_BYTES;
+    const overLimitError = () => Error(`GZip 解压输出超过安全上限（${limit} 字节），已中止解压`);
     if (typeof DecompressionStream === 'function') {
       const ds = new DecompressionStream('gzip');
       const writer = ds.writable.getWriter();
-      writer.write(compressed);
-      writer.close();
-      const chunks = [];
       const reader = ds.readable.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
+      // 写入端错误由读取端 read() 暴露；这里吞掉避免超限 cancel 时产生未处理 rejection。
+      const writeDone = (async () => {
+        try {
+          await writer.write(compressed);
+          await writer.close();
+        } catch (_) {}
+      })();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          // 逐块累计并在超限当块立即 cancel，不等全部解压完才发现（防 zip bomb 占满内存）。
+          total += value ? value.byteLength : 0;
+          if (total > limit) {
+            try { await reader.cancel(); } catch (_) {}
+            try { await writer.abort(); } catch (_) {}
+            throw overLimitError();
+          }
+          chunks.push(value);
+        }
+      } finally {
+        await writeDone;
       }
       return concatBytes(...chunks);
     }
     if (typeof require === 'function') {
-      return new Uint8Array(require('node:zlib').gunzipSync(compressed));
+      // Node fallback 同样设上限：maxBuffer 让 zlib 在超限时直接报错，避免先分配超大 Buffer。
+      let out;
+      try {
+        out = require('node:zlib').gunzipSync(compressed, { maxBuffer: limit + 1 });
+      } catch (err) {
+        if (err && (err.code === 'ERR_BUFFER_TOO_LARGE' || /maxBuffer|too large/i.test(String(err.message || err)))) {
+          throw overLimitError();
+        }
+        throw err;
+      }
+      if (out.length > limit) throw overLimitError();
+      return new Uint8Array(out);
     }
     throw Error('当前环境不支持 GZip 解压');
   }
@@ -279,7 +323,8 @@
   }
 
   async function deriveAesKdf(compositeKey32, seed32, rounds) {
-    const rCount = Number(rounds);
+    // 轮数来自库文件头且本函数为同步循环，超限必须在开跑前拒绝（上限依据见文件头常量注释）。
+    const rCount = Math.floor(Number(rounds));
     if (!Number.isFinite(rCount) || rCount < 1 || rCount > MAX_AES_KDF_ROUNDS) {
       throw Error('KDBX AES-KDF 迭代次数超出安全上限');
     }
@@ -291,7 +336,7 @@
       let s1 = ((compositeKey32[o + 4] << 24) | (compositeKey32[o + 5] << 16) | (compositeKey32[o + 6] << 8) | compositeKey32[o + 7]) ^ rk[1];
       let s2 = ((compositeKey32[o + 8] << 24) | (compositeKey32[o + 9] << 16) | (compositeKey32[o + 10] << 8) | compositeKey32[o + 11]) ^ rk[2];
       let s3 = ((compositeKey32[o + 12] << 24) | (compositeKey32[o + 13] << 16) | (compositeKey32[o + 14] << 8) | compositeKey32[o + 15]) ^ rk[3];
-      for (let r = 0; r < rounds; r++) {
+      for (let r = 0; r < rCount; r++) {
         let k = 4;
         for (let nr = 0; nr < 13; nr++) {
           const t0 = AES_TE0[s0 >>> 24] ^ AES_TE1[(s1 >>> 16) & 0xff] ^ AES_TE2[(s2 >>> 8) & 0xff] ^ AES_TE3[s3 & 0xff] ^ rk[k++];
@@ -304,7 +349,7 @@
         const f1 = ((AES_SBOX[s1 >>> 24] << 24) | (AES_SBOX[(s2 >>> 16) & 0xff] << 16) | (AES_SBOX[(s3 >>> 8) & 0xff] << 8) | AES_SBOX[s0 & 0xff]) ^ rk[57];
         const f2 = ((AES_SBOX[s2 >>> 24] << 24) | (AES_SBOX[(s3 >>> 16) & 0xff] << 16) | (AES_SBOX[(s0 >>> 8) & 0xff] << 8) | AES_SBOX[s1 & 0xff]) ^ rk[58];
         const f3 = ((AES_SBOX[s3 >>> 24] << 24) | (AES_SBOX[(s0 >>> 16) & 0xff] << 16) | (AES_SBOX[(s1 >>> 8) & 0xff] << 8) | AES_SBOX[s2 & 0xff]) ^ rk[59];
-        if (r + 1 < rounds) {
+        if (r + 1 < rCount) {
           s0 = f0 ^ rk[0]; s1 = f1 ^ rk[1]; s2 = f2 ^ rk[2]; s3 = f3 ^ rk[3];
         } else {
           s0 = f0; s1 = f1; s2 = f2; s3 = f3;
@@ -528,13 +573,31 @@
     }
   }
 
-  function deriveArgon2(passwordBytes, { salt, memoryKiB, iterations, parallelism, type, version = 0x13, secret = new Uint8Array(0), assoc = new Uint8Array(0) }) {
-    if ((memoryKiB | 0) > MAX_ARGON2_KIB || Number(memoryKiB) > MAX_ARGON2_KIB) {
+  // 同步与 worker 两条路径共用同一校验：worker 路径在 postMessage 前调用，
+  // 避免恶意参数先被派发到 worker 才发现（worker 文件本身不在本次修改范围内）。
+  function assertArgon2Params(memoryKiB, iterations, parallelism) {
+    const memKiB = Number(memoryKiB);
+    // iterations/parallelism 缺省时旧行为按 1 处理，保持兼容；显式给出的非法值则拒绝。
+    const iters = iterations == null ? 1 : Math.floor(Number(iterations));
+    const lanes = parallelism == null ? 1 : Math.floor(Number(parallelism));
+    if (!Number.isFinite(memKiB) || memKiB < 1 || !Number.isFinite(iters) || iters < 1
+      || !Number.isFinite(lanes) || lanes < 1) {
+      throw Error('KDBX Argon2 参数损坏');
+    }
+    if (memKiB > MAX_ARGON2_KIB) {
       throw Error('KDBX Argon2 内存参数超出安全上限');
     }
-    if (Number(iterations) > MAX_ARGON2_ITERS || Number(parallelism) > MAX_ARGON2_LANES) {
+    if (iters > MAX_ARGON2_ITERS || lanes > MAX_ARGON2_LANES) {
       throw Error('KDBX Argon2 迭代或并行度参数超出安全上限');
     }
+    // 只查单项不够：1GiB×100 轮单项都不超限却能阻塞数分钟，故再查乘积（总工作量）。
+    if (memKiB * iters > MAX_ARGON2_WORK_KIB_ITERS) {
+      throw Error('KDBX Argon2 内存×迭代乘积超出安全上限');
+    }
+  }
+
+  function deriveArgon2(passwordBytes, { salt, memoryKiB, iterations, parallelism, type, version = 0x13, secret = new Uint8Array(0), assoc = new Uint8Array(0) }) {
+    assertArgon2Params(memoryKiB, iterations, parallelism);
     const pwU8 = toU8(passwordBytes);
     const saltU8 = toU8(salt);
     const secU8 = toU8(secret);
@@ -728,12 +791,8 @@
   }
 
   async function deriveArgon2Async(passwordBytes, opts = {}) {
-    if ((opts.memoryKiB | 0) > MAX_ARGON2_KIB || Number(opts.memoryKiB) > MAX_ARGON2_KIB) {
-      throw Error('KDBX Argon2 内存参数超出安全上限');
-    }
-    if (Number(opts.iterations) > MAX_ARGON2_ITERS || Number(opts.parallelism) > MAX_ARGON2_LANES) {
-      throw Error('KDBX Argon2 迭代或并行度参数超出安全上限');
-    }
+    // 派发 worker 前先校验（含乘积上限），同步回退路径 deriveArgon2 内还会再校验一次。
+    assertArgon2Params(opts.memoryKiB, opts.iterations, opts.parallelism);
     const rt = (root.browser && root.browser.runtime) || (root.chrome && root.chrome.runtime) || null;
     const WorkerCtor = root.Worker;
     if (typeof WorkerCtor === 'function' && rt && typeof rt.getURL === 'function') {
@@ -1209,15 +1268,25 @@
   }
 
   function decodeXmlEntities(s) {
-    return String(s || '').replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (_, code) => {
+    return String(s || '').replace(/&(#(?:x|X)[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (_, code) => {
       if (code === 'amp') return '&';
       if (code === 'lt') return '<';
       if (code === 'gt') return '>';
       if (code === 'quot') return '"';
       if (code === 'apos') return "'";
       if (code[0] === '#') {
-        const n = code[1].toLowerCase() === 'x' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
-        return Number.isFinite(n) ? String.fromCodePoint(n) : _;
+        const isHex = code[1] === 'x' || code[1] === 'X';
+        const n = isHex ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
+        // 只接受 XML 1.0 合法字符：非法码点（孤代理 D800-DFFF、>10FFFF、FFFE/FFFF、
+        // 除 tab/LF/CR 外的控制字符）一律替换为 U+FFFD，避免 lone surrogate/控制字符
+        // 注入字段，也避免 String.fromCodePoint 对超范围码点抛 RangeError 中断导入。
+        const isValidXmlChar = Number.isFinite(n) && (
+          n === 0x9 || n === 0xA || n === 0xD
+          || (n >= 0x20 && n <= 0xD7FF)
+          || (n >= 0xE000 && n <= 0xFFFD)
+          || (n >= 0x10000 && n <= 0x10FFFF)
+        );
+        return isValidXmlChar ? String.fromCodePoint(n) : '\uFFFD';
       }
       return _;
     });
@@ -1251,13 +1320,19 @@
       const selfClosing = /\/\s*>$/.test(tok);
       if (/^<Group\b/i.test(tok)) {
         if (!selfClosing) {
+          // 分组嵌套深度上限，防恶意 XML 用海量嵌套 Group 撑爆内存（正常库远低于 64 层）。
+          if (groupStack.length >= MAX_XML_DEPTH) throw Error('KeePass XML 嵌套深度超过安全上限');
           const parentTrash = groupStack.length ? groupStack[groupStack.length - 1].isTrash : false;
           groupStack.push({ uuid: '', name: '', isTrash: parentTrash });
         }
       } else if (/^<\/Group>/i.test(tok)) {
         groupStack.pop();
       } else if (/^<History\b/i.test(tok)) {
-        if (!selfClosing) inHistory++;
+        if (!selfClosing) {
+          // History 嵌套同理设上限，避免计数器被恶意深嵌套无限推高。
+          if (inHistory >= MAX_XML_DEPTH) throw Error('KeePass XML 嵌套深度超过安全上限');
+          inHistory++;
+        }
       } else if (/^<\/History>/i.test(tok)) {
         if (inHistory > 0) inHistory--;
       } else if (/^<Entry\b/i.test(tok)) {
@@ -1395,7 +1470,13 @@
       deriveArgon2Async,
       buildCompositeKey,
       pickOtpFromFields,
-      decodeXmlEntities
+      decodeXmlEntities,
+      // 暴露安全上限常量供 keepass-kdbx.js 共用同一深度阈值、及单测断言阈值兼容性。
+      MAX_ARGON2_KIB,
+      MAX_ARGON2_WORK_KIB_ITERS,
+      MAX_AES_KDF_ROUNDS,
+      MAX_GUNZIP_BYTES,
+      MAX_XML_DEPTH
     }
   };
 })(typeof globalThis === 'object' ? globalThis : this);

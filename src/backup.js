@@ -1,16 +1,34 @@
 /* 账号配置备份（导出 / 导入），在后台运行。
  * 内容：全部账号（容器名称、颜色、分组）、每个账号的登录 Cookie（Google / Flow / RunningHub）、Flow 登录邮箱密码和 2FA、
  *       RunningHub 邀请码、Gemini Key。（RunningHub API Key 已停用，不导出。）
- * 文件一律加密：用导出时设的密码（PBKDF2-SHA256 31 万次）派生 AES-256-GCM 密钥；没有密码打不开，改动一个字节也打不开。
+ * 文件一律加密：用导出时设的密码（PBKDF2-SHA256 60 万次）派生 AES-256-GCM 密钥；没有密码打不开，改动一个字节也打不开。
+ * 导入按文件头 iter 解密，旧备份（31 万次）仍可导入；MIN_ITER 只挡异常低的伪造文件头。
  * 导入：按邮箱（没有邮箱按名称）对上已有账号，对不上就新建容器；Cookie 写回对应容器；已有的 Key 不重复添加。 */
 (root => {
   'use strict';
-  const ITER = 310000;
+  // 导出迭代数对齐 OWASP 对 PBKDF2-SHA256 的现行建议（600000）；导入用文件头 iter，MIN_ITER 保持 100000 不挡旧备份。
+  const ITER = 600000;
   const MIN_ITER = 100000;
   const MAX_ITER = 2000000;
   const VALID_COLORS = new Set(['blue', 'turquoise', 'green', 'yellow', 'orange', 'red', 'pink', 'purple', 'toolbar']);
   const VALID_ICONS = new Set(['fingerprint', 'briefcase', 'dollar', 'cart', 'circle', 'gift', 'vacation', 'food', 'fruit', 'pet', 'tree', 'chill', 'fence']);
   const VALID_SAME_SITE = new Set(['no_restriction', 'lax', 'strict', 'unspecified']);
+  // 安全（C10）：导入上限。依据：正常备份是本机容器快照——账号以百计、每容器 cookie 以百计、单个 cookie 值浏览器上限约 4KB；
+  // 上限取数倍余量（2000 账号 / 每账号 2000 条 / 总计 20 万条 / 文本 64MiB），既不误杀大户正常备份，
+  // 又挡住恶意/损坏文件用海量条目把容器和 cookie 库撑爆。超限整单拒绝且在任何写入前判定，不做半导入。
+  const LIMITS = {
+    textChars: 64 * 1024 * 1024,
+    accounts: 2000,
+    cookiesPerAccount: 2000,
+    cookiesTotal: 200000,
+    groups: 500,
+    gemini: 1000,
+    cookieName: 256,
+    cookieValue: 8192,
+    email: 320,
+    password: 1024,
+    twoFactorCode: 512
+  };
   const te = new TextEncoder(), td = new TextDecoder();
   const b64 = u8 => {
     let s = '';
@@ -52,6 +70,8 @@
     }
   }
   async function open(text, password) {
+    // 先限大小再 JSON.parse/解密，避免超大文本先把内存吃满。
+    if (typeof text !== 'string' || text.length > LIMITS.textChars) throw Error('账号配置文件过大，已拒绝导入');
     let f;
     try { f = JSON.parse(text); } catch (_) { throw Error('不是账号配置文件'); }
     if (!f || f.type !== 'account-backup' || typeof f.salt !== 'string' || typeof f.iv !== 'string' || typeof f.data !== 'string') {
@@ -92,6 +112,25 @@
     if (/[\x00-\x1f\x7f\s\\?#;]/.test(cpath)) return false;
     if (/(?:^|\/)\.\.(?:\/|$)/.test(cpath)) return false;
     return true;
+  }
+
+  // 安全（C10）：cookie 域名白名单。导出收集的是整容器全部 cookie，正常 Google 登录态落在 google.com（含各国域
+  // google.<tld>/google.co.<tld>）与 youtube.com（Google SSO），Flow 在 flow.google.com/labs.google（*.google 为 Google 自有 TLD），
+  // RunningHub 在 runninghub.ai，Dola 是本扩展内置生成平台（dola.com）；其余域名一律跳过并计数，
+  // 防止备份文件往任意站点植入 cookie（会话固定/账号劫持）。新增平台时在此显式加域名，不要放宽成任意域名。
+  function isAllowedCookieDomain(host) {
+    const h = String(host || '').toLowerCase().replace(/^\./, '');
+    if (!h) return false;
+    if (h === 'google.com' || h.endsWith('.google.com')) return true;
+    if (/^(?:[a-z0-9-]+\.)*google\.(?:[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$/.test(h)) return true;
+    if (h === 'youtube.com' || h.endsWith('.youtube.com')) return true;
+    if (h === 'googleusercontent.com' || h.endsWith('.googleusercontent.com')) return true;
+    if (h === 'gstatic.com' || h.endsWith('.gstatic.com')) return true;
+    if (h === 'googleapis.com' || h.endsWith('.googleapis.com')) return true;
+    if (h.endsWith('.google')) return true; // labs.google / flow-content.google 等 Google 自有 TLD
+    if (h === 'runninghub.ai' || h.endsWith('.runninghub.ai')) return true;
+    if (h === 'dola.com' || h.endsWith('.dola.com')) return true;
+    return false;
   }
 
   const COOKIE_KEYS = ['name', 'value', 'domain', 'hostOnly', 'path', 'secure', 'httpOnly', 'sameSite', 'session', 'expirationDate', 'firstPartyDomain', 'partitionKey'];
@@ -175,6 +214,17 @@
     async function importAll(text, password) {
       const b = await open(text, password);
       if (!b || !Array.isArray(b.accounts)) throw Error('文件里没有账号');
+      // 安全（C10）：任何写入前先做全量条数预检，超限整单拒绝，避免半导入后才发现撑爆。
+      if (b.accounts.length > LIMITS.accounts) throw Error(`备份里账号过多（${b.accounts.length} 个，上限 ${LIMITS.accounts}），已拒绝导入`);
+      if (Array.isArray(b.groups) && b.groups.length > LIMITS.groups) throw Error('备份里分组过多，已拒绝导入');
+      if (Array.isArray(b.gemini) && b.gemini.length > LIMITS.gemini) throw Error('备份里 Gemini Key 过多，已拒绝导入');
+      let cookiesTotal = 0;
+      for (const a of b.accounts) {
+        const n = a && Array.isArray(a.cookies) ? a.cookies.length : 0;
+        if (n > LIMITS.cookiesPerAccount) throw Error(`单个账号 cookie 过多（${n} 条，上限 ${LIMITS.cookiesPerAccount}），已拒绝导入`);
+        cookiesTotal += n;
+        if (cookiesTotal > LIMITS.cookiesTotal) throw Error(`备份里 cookie 总数过多（上限 ${LIMITS.cookiesTotal}），已拒绝导入`);
+      }
       const hasSecretCreds = b.accounts.some(a => a?.flow && (a.flow.password || a.flow.twoFactorCode))
         || (Array.isArray(b.gemini) && b.gemini.length > 0);
       if (hasSecretCreds && (root.BAMVault?.isLocked?.() || (root.__bamKeePassVaultInstance?.isConfigured?.() && !root.__bamKeePassVaultInstance?.isUnlocked?.()))) {
@@ -205,6 +255,9 @@
       }
       const claimedIds = new Set();
       let created = 0, matched = 0, cookieN = 0, cookieFail = 0, credFail = 0;
+      // 白名单外 cookie 跳过计数与域名清单（清单去重封顶，避免结果被海量域名撑大）。
+      let skippedDomains = 0;
+      const skippedDomainSet = new Set();
       for (const a of b.accounts) {
         if (!a || typeof a !== 'object') continue;
         const email = String((a.flow && a.flow.email) || '').trim().toLowerCase();
@@ -232,11 +285,18 @@
           if (!ck || typeof ck !== 'object') { cookieFail++; continue; }
           if (!ck.session && ck.expirationDate && ck.expirationDate * 1000 < Date.now()) continue;
           const ckName = typeof ck.name === 'string' ? ck.name : '';
-          if (!ckName || /[\x00-\x20\x7f;=]/.test(ckName)) { cookieFail++; continue; }
+          if (!ckName || ckName.length > LIMITS.cookieName || /[\x00-\x20\x7f;=]/.test(ckName)) { cookieFail++; continue; }
+          if (String(ck.value ?? '').length > LIMITS.cookieValue) { cookieFail++; continue; }
           const rawDomain = String(ck.domain || '').trim();
           const host = rawDomain.replace(/^\./, '');
           const cpath = String(ck.path || '/');
           if (!isValidCookieHost(host) || !isValidCookiePath(cpath)) { cookieFail++; continue; }
+          // 安全（C10）：白名单外域名不写 cookie，只计数警告，防止备份文件往任意站点植入会话。
+          if (!isAllowedCookieDomain(host)) {
+            skippedDomains++;
+            if (skippedDomainSet.size < 50) skippedDomainSet.add(host.toLowerCase());
+            continue;
+          }
           const isHostPrefix = ckName.startsWith('__Host-');
           const isSecurePrefix = isHostPrefix || ckName.startsWith('__Secure-');
           if (isHostPrefix && cpath !== '/') { cookieFail++; continue; }
@@ -273,8 +333,23 @@
           }
         }
         const f = a.flow && typeof a.flow === 'object' ? a.flow : {};
-        if (f.email || f.password || f.twoFactorCode || f.enabled !== undefined) {
-          try { await flowTasks.dispatch({ op: 'restoreAccount', id, ...f }); } catch (_) { credFail++; }
+        // 安全（C20）：合并语义——备份里空的邮箱/密码/2FA 不覆盖已有非空凭据（空备份不能清空账号），
+        // 缺失字段用现有值补齐再下发，因为 restoreAccount 的 KeePass 分支会把空串当新值写入。
+        // 同时只下发白名单字段并限长：备份里的任意键（如伪造 op/id）绝不能透传进 dispatch。
+        const existing = flowNow && flowNow[id] && typeof flowNow[id] === 'object' ? flowNow[id] : {};
+        const pickCred = (incoming, current, max) => {
+          const v = typeof incoming === 'string' ? incoming : '';
+          if (v && v.length <= max) return v;
+          return typeof current === 'string' ? current : '';
+        };
+        const merged = {
+          email: pickCred(f.email, existing.email, LIMITS.email),
+          password: pickCred(f.password, existing.password, LIMITS.password),
+          twoFactorCode: pickCred(f.twoFactorCode, existing.twoFactorCode, LIMITS.twoFactorCode)
+        };
+        if (typeof f.enabled === 'boolean') merged.enabled = f.enabled;
+        if (merged.email || merged.password || merged.twoFactorCode || merged.enabled !== undefined) {
+          try { await flowTasks.dispatch({ op: 'restoreAccount', id, ...merged }); } catch (_) { credFail++; }
         }
         const gName = typeof a.group === 'string' ? a.group.trim() : '';
         const g = gName && groupId.get(gName);
@@ -282,7 +357,8 @@
       }
       if (b.homeUrl !== undefined || b.interval !== undefined) {
         const setPatch = {};
-        if (typeof b.homeUrl === 'string') setPatch.homeUrl = b.homeUrl;
+        // 空 homeUrl 不覆盖已有设置（同 C20 合并语义），且限长防异常文本。
+        if (typeof b.homeUrl === 'string' && b.homeUrl.trim() && b.homeUrl.length <= 2048) setPatch.homeUrl = b.homeUrl;
         if (Number.isFinite(b.interval)) setPatch.interval = b.interval;
         if (Object.keys(setPatch).length) await engine.dispatch({ type: 'settings.save', settings: setPatch }).catch(() => {});
       }
@@ -294,9 +370,9 @@
         const st = await runningHub.dispatch({ op: 'state' }).catch(() => null);
         if (st && !st.inviteCode) await runningHub.dispatch({ op: 'setInvite', inviteCode: b.rhInvite }).catch(() => {});
       }
-      return { created, matched, cookies: cookieN, cookieFail, credFail, gemini: gem.added || 0 };
+      return { created, matched, cookies: cookieN, cookieFail, credFail, gemini: gem.added || 0, skippedDomains, skippedDomainList: [...skippedDomainSet] };
     }
     return { dispatch: msg => msg?.op === 'export' ? exportAll(msg.password) : msg?.op === 'import' ? importAll(msg.text, msg.password) : Promise.reject(Error('未知操作')) };
   }
-  root.BAMBackup = { createBackup, seal, open };
+  root.BAMBackup = { createBackup, seal, open, isAllowedCookieDomain, LIMITS, ITER };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

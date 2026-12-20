@@ -116,22 +116,28 @@
     t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
   };
 
-  function buttonTexts(limit = 60) {
+  // I12 诊断脱敏：URL 只留域名+路径前段（去掉文档 ID/查询参数），文本去邮箱与长令牌并限长。
+  const redactText = (t, max = 120) => clean(String(t || '')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<邮箱>')
+    .replace(/https?:\/\/[^\s]+/g, m => { try { const u = new URL(m); return u.hostname + u.pathname.split('/').slice(0, 3).join('/'); } catch (_) { return '<链接>'; } })
+    .replace(/[A-Za-z0-9_-]{32,}/g, '<长串>')).slice(0, max);
+  const redactUrl = u => { try { const x = new URL(u); return x.hostname + x.pathname.split('/').slice(0, 3).join('/'); } catch (_) { return ''; } };
+  function buttonTexts(limit = 30) {
     const out = [], seen = new Set();
     for (const el of clickables()) {
       const t = shortLabel(el);
-      if (t && !seen.has(t)) { seen.add(t); out.push(t.slice(0, 60)); }
+      if (t && !seen.has(t)) { seen.add(t); out.push(redactText(t, 40)); }
       if (out.length >= limit) break;
     }
     return out;
   }
   function diagnose() {
     return {
-      url: location.href,
-      title: document.title || '',
-      buttons: buttonTexts(60),
-      inputs: qa('input, textarea, [contenteditable="true"], [role="textbox"], [role="slider"]').filter(visible).slice(0, 20)
-        .map(el => `${el.localName}${el.type ? ':' + el.type : ''} ${clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 40)}`)
+      url: redactUrl(location.href),
+      title: redactText(document.title || '', 40),
+      buttons: buttonTexts(30),
+      inputs: qa('input, textarea, [contenteditable="true"], [role="textbox"], [role="slider"]').filter(visible).slice(0, 12)
+        .map(el => `${el.localName}${el.type ? ':' + el.type : ''} ${redactText(el.getAttribute('aria-label') || el.getAttribute('placeholder') || '', 30)}`)
     };
   }
   function pageKind() {
@@ -143,7 +149,7 @@
     return 'other';
   }
   function probe() {
-    return { ok: true, url: location.href, kind: pageKind(), buttons: buttonTexts(60) };
+    return { ok: true, url: redactUrl(location.href), kind: pageKind(), buttons: buttonTexts(30) };
   }
 
   // 关掉挡路的弹窗/提示（只点明确的「知道了/关闭/跳过」，不碰生成相关按钮）。
@@ -468,18 +474,18 @@
     if (kind === 'login') return { state: 'login', detail: '页面跳到了 Google 登录' };
     const alerts = alertText();
     const body = clean(document.body?.innerText || '');
-    if (TEXT.quota.test(alerts) || TEXT.quota.test(body)) return { state: 'quota', detail: (alerts || body).slice(0, 200) };
+    if (TEXT.quota.test(alerts) || TEXT.quota.test(body)) return { state: 'quota', detail: redactText(alerts || body, 160) };
     const insert = findByText(TEXT.insert, { enabledOnly: true });
     if (insert) return { state: 'ready', detail: '片段已生成，可以 Insert' };
-    if (TEXT.blocked.test(alerts)) return { state: 'blocked', detail: alerts.slice(0, 200) };
-    if (TEXT.failed.test(alerts)) return { state: 'failed', detail: alerts.slice(0, 200) };
+    if (TEXT.blocked.test(alerts)) return { state: 'blocked', detail: redactText(alerts, 160) };
+    if (TEXT.failed.test(alerts)) return { state: 'failed', detail: redactText(alerts, 160) };
     const prog = qa('[role="progressbar"]').filter(visible)[0];
     if (prog || TEXT.generating.test(alerts) || TEXT.generating.test(body.slice(0, 4000))) {
-      return { state: 'generating', detail: alerts.slice(0, 120) };
+      return { state: 'generating', detail: redactText(alerts, 100) };
     }
     const gen = generateButton();
     if (gen && disabled(gen)) return { state: 'generating', detail: 'Generate 按钮变灰，生成中' };
-    return { state: 'unknown', detail: alerts.slice(0, 120) };
+    return { state: 'unknown', detail: redactText(alerts, 100) };
   }
 
   async function clickInsert() {

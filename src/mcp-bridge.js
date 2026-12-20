@@ -44,11 +44,12 @@
 
   function generateDeviceApiKey() {
     const bytes = new Uint8Array(24);
-    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    // 安全修复（L17）：密钥生成只许 crypto.getRandomValues，无安全随机源直接报错，
+    // 不再回退 Math.random（可预测）。
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+      throw Error('当前环境无安全随机源（crypto.getRandomValues），拒绝生成密钥');
     }
+    crypto.getRandomValues(bytes);
     let hex = '';
     for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
     return 'fbk_' + hex;
@@ -214,6 +215,11 @@
         storeInMuseServer: cfg.storeInMuseServer !== false,
         autoUpdate: cfg.autoUpdate !== false,
         updateFeedUrl: cfg.updateFeedUrl || DEFAULT_UPDATE_FEED_URL,
+        // 安全修复（L9）：重置密钥后旧密钥在重新部署网关前仍有效，界面据此明示。
+        keyResetPendingRedeploy: !!cfg.keyResetPendingRedeploy,
+        keyResetWarning: cfg.keyResetPendingRedeploy
+          ? '已重置密钥：旧密钥与旧 OAuth 授权在重新部署私人云网关前仍然有效，请尽快点「一键部署/更新网关」完成失效。'
+          : '',
         instanceMode: hostInstanceMode,
         softwareUpdate: runtimeState.softwareUpdate || null
       };
@@ -231,6 +237,7 @@
         next.defaultDeliveryMode = patch.defaultDeliveryMode;
       }
       if (patch.storeInMuseServer !== undefined) next.storeInMuseServer = !!patch.storeInMuseServer;
+      if (patch.keyResetPendingRedeploy !== undefined) next.keyResetPendingRedeploy = !!patch.keyResetPendingRedeploy;
       if (patch.autoUpdate !== undefined) next.autoUpdate = !!patch.autoUpdate;
       if (patch.updateFeedUrl !== undefined) {
         const rawFeed = String(patch.updateFeedUrl || '').trim();
@@ -452,13 +459,27 @@
       const targetUrl = workerUrl !== undefined
         ? normalizeWorkerBase(workerUrl)
         : normalizeWorkerBase(cfg.workerUrl);
+      // 安全修复（L9）：本地换密钥不会自动失效已部署网关上的旧密钥（旧密钥写在
+      // Worker bindings 里，OAuth 令牌由旧 OAUTH_SIGNING_SECRET 签发）。标记待重新
+      // 部署并明示失效时点；重新部署会写入新密钥+新签名密钥，旧凭据随之失效。
+      // 本地无 Cloudflare 凭据时无法自动联动部署，只能引导用户点一键部署。
       const state = await saveConfig({
         enabled: true,
         workerUrl: targetUrl,
         bridgeSecret: freshKey,
-        museToken: freshKey
+        museToken: freshKey,
+        keyResetPendingRedeploy: !!targetUrl
       });
-      return { state, apiKey: freshKey, mcpUrl: state.mcpUrl };
+      return {
+        state,
+        apiKey: freshKey,
+        mcpUrl: state.mcpUrl,
+        needsRedeploy: !!targetUrl,
+        oldKeyRevoked: !targetUrl,
+        warning: targetUrl
+          ? '旧密钥与旧 OAuth 授权在重新部署私人云网关前仍然有效，请立即点「一键部署/更新网关」；部署完成后旧密钥失效。'
+          : ''
+      };
     }
 
     let lastNetFlushAt = 0;
@@ -585,7 +606,7 @@
           Authorization: `Bearer ${bridgeSecret}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.3' }),
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.4' }),
         signal: AbortSignal.timeout(12000)
       });
       let r;
@@ -653,7 +674,7 @@
     async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
       await loaded;
       await ensureHostBootstrap({ refreshSha: true });
-      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.4';
       const candidates = [];
       let lastCheckErr = null;
       const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
@@ -785,7 +806,7 @@
     async function applySoftwareUpdate({ waitUntilIdle = false } = {}) {
       if (applyInFlight) return applyInFlight;
       applyInFlight = (async () => {
-        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.4';
         const chk = runtimeState.softwareUpdate?.latest
           ? runtimeState.softwareUpdate
           : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
@@ -921,12 +942,21 @@
         const errJson = await r.json().catch(() => ({}));
         throw Error(errJson.error || `下载更新包失败 (HTTP ${r.status})`);
       }
+      // 安全修复（I19）：整包入内存前先按 Content-Length 拦截，读完再复核（上限 64 MiB）。
+      if (Number(r.headers.get('content-length') || 0) > 64 * 1024 * 1024) {
+        throw Error('更新包过大（上限 64 MiB），已拒绝下载');
+      }
       const buf = await r.arrayBuffer();
+      if (buf.byteLength > 64 * 1024 * 1024) {
+        throw Error('更新包过大（上限 64 MiB），已拒绝下载');
+      }
       const actualSha = await sha256HexFromBuf(buf);
       if (actualSha !== String(latest.sha256).toLowerCase()) {
         throw Error('云端更新包 SHA-256 校验失败，已中止下载');
       }
-      const filename = String(latest.filename || `flow-ext-${latest.version}.xpi`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      // 安全修复（I19）：文件名只取 basename 并清洗，防路径穿越与隐藏文件。
+      const filename = (String(latest.filename || `flow-ext-${latest.version}.xpi`).split(/[\\/]/).pop() || `flow-ext-${latest.version}.xpi`)
+        .replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120) || `flow-ext-${latest.version}.xpi`;
       if (api.downloads?.download) {
         const blob = new Blob([buf], { type: 'application/octet-stream' });
         const blobUrl = URL.createObjectURL(blob);
@@ -949,10 +979,15 @@
       await loaded;
       if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
       const ver = String(version || '').trim();
-      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.3）');
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.4）');
       const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
       if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
+      // 安全修复（I19）：base64 解码前先按长度估算拦截超大包（上限 64 MiB）。
+      if (b64.length > Math.ceil(64 * 1024 * 1024 * 4 / 3) + 1024) {
+        throw Error('更新包过大（上限 64 MiB），已拒绝发布');
+      }
       const binStr = atob(b64);
+      if (binStr.length > 64 * 1024 * 1024) throw Error('更新包过大（上限 64 MiB），已拒绝发布');
       const bytes = new Uint8Array(binStr.length);
       for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
       const sha256 = await sha256HexFromBuf(bytes.buffer);
@@ -966,7 +1001,7 @@
           Authorization: `Bearer ${bearer}`,
           'Content-Type': 'application/octet-stream',
           'X-Update-Version': ver,
-          'X-Update-Filename': encodeURIComponent(String(filename || `flow-ext-${ver}.xpi`)),
+          'X-Update-Filename': encodeURIComponent((String(filename || `flow-ext-${ver}.xpi`).split(/[\\/]/).pop() || `flow-ext-${ver}.xpi`).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120)),
           'X-Update-Sha256': sha256,
           'X-Update-Notes': encodeURIComponent(String(notes || '')),
           'X-Update-Public': isPublic === false ? '0' : '1'
@@ -981,7 +1016,7 @@
         }
         throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
       }
-      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.4';
       runtimeState.softwareUpdate = {
         checkedAt: Date.now(),
         currentVersion: curVer,
@@ -1132,7 +1167,7 @@
           if (!base) break;
           const { bridgeSecret } = await getSecrets();
           await refreshKeyMask();
-          const version = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.4';
 
           // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
           if (!runtimeState.connected) {
@@ -1416,7 +1451,11 @@
             { type: 'durable_object_namespace', name: 'FLOW_HUB', class_name: 'FlowBrowserHub' },
             { type: 'secret_text', name: 'MUSE_API_TOKEN', text: freshKey },
             { type: 'secret_text', name: 'BRIDGE_SECRET', text: freshKey },
-            { type: 'secret_text', name: 'OAUTH_SIGNING_SECRET', text: jwtSecret }
+            { type: 'secret_text', name: 'OAUTH_SIGNING_SECRET', text: jwtSecret },
+            // 安全修复（L2）：一键部署的是单租户私人网关，写入 SINGLE_TENANT_ONLY=1，
+            // Worker 只认 bindings 里的主密钥，拒绝任意自造 fbk_* 密钥开新房间。
+            // 注意：已部署的旧网关需重新部署一次才会带上该绑定并生效。
+            { type: 'plain_text', name: 'SINGLE_TENANT_ONLY', text: '1' }
           ]
         };
         if (!existingTag) {
@@ -1462,6 +1501,8 @@
           workerUrl,
           bridgeSecret: freshKey,
           museToken: freshKey,
+          // 安全修复（L9）：部署已把新密钥写入 bindings，旧密钥/OAuth 授权失效，清待办标记。
+          keyResetPendingRedeploy: false,
           defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
           storeInMuseServer: true
         });
@@ -1544,9 +1585,14 @@
           });
           const startData = await startRes.json().catch(() => ({}));
           if (startRes.ok && startData?.ok && startData.state) {
-            useHostCallback = true;
-            oauthState = startData.state;
-            redirectUri = startData.redirectUri || redirectUri;
+            // 安全修复（L10）：宿主返回的 redirectUri 只许本机回环 /oauth/callback，
+            // 防止被诱导把授权码发到外部地址；不合规就不用宿主回调。
+            const cand = String(startData.redirectUri || '');
+            if (/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/oauth\/callback$/.test(cand)) {
+              useHostCallback = true;
+              oauthState = startData.state;
+              redirectUri = cand;
+            }
           }
         } catch (_) {}
 
@@ -1581,7 +1627,8 @@
           try {
             const parsed = new URL(u);
             const st = parsed.searchParams.get('state') || '';
-            if (st && st !== oauthState) return;
+            // 安全修复（L10）：state 必须存在且与发出时相等才接受 code，缺失一律忽略。
+            if (!st || st !== oauthState) return;
             capturedErr = parsed.searchParams.get('error_description') || parsed.searchParams.get('error') || '';
             capturedCode = parsed.searchParams.get('code') || '';
           } catch (_) {}

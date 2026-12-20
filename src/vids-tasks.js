@@ -8,6 +8,9 @@
   const meta = () => root.BAMPlatforms?.vids;
   const ACTIVE = new Set(['running', 'downloading']);
   const MAX_PREP_ATTEMPTS = 3; // 没点生成就失败：换账号自动重试的上限
+  // I11 输入上限（宽松防 DoS）：单批≤500 条、任务总量≤5000、prompt≤20000 字符、参考图≤7 张
+  const MAX_BATCH_TASKS = 500, MAX_TOTAL_TASKS = 5000, MAX_PROMPT_CHARS = 20000, MAX_LIMIT = 100000;
+  const finiteNum = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 
   // ---- 纯逻辑（可离线测）----
   function rollMonth(a, now = Date.now()) {
@@ -23,9 +26,11 @@
     return a;
   }
   function remaining(a) {
+    // I11：账本数值有限性校验，Infinity/NaN 一律按 0 处理，防额度被撑成无限
+    const fin = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_LIMIT) : 0; };
     return {
-      clips: Math.max(0, (Number(a.limitClips) || 0) - (Number(a.usedClips) || 0)),
-      seconds: Math.max(0, (Number(a.limitSeconds) || 0) - (Number(a.usedSeconds) || 0))
+      clips: Math.max(0, fin(a.limitClips) - fin(a.usedClips)),
+      seconds: Math.max(0, fin(a.limitSeconds) - fin(a.usedSeconds))
     };
   }
   function canAfford(a, sec) {
@@ -134,7 +139,11 @@
           db.get('vidsSettings').catch(() => null)
         ]);
         tasks = Array.isArray(savedTasks) ? savedTasks : [];
-        for (const a of savedAccounts || []) if (a && a.id) ledger[a.id] = a;
+        { const seen = new Set(); tasks = tasks.filter(t => t && t.id && !seen.has(t.id) && seen.add(t.id)).slice(0, MAX_TOTAL_TASKS); } // I11：重复 ID 去重+总量上限
+        for (const a of savedAccounts || []) if (a && a.id) {
+          for (const k of ['usedClips', 'usedSeconds', 'limitClips', 'limitSeconds']) a[k] = Math.min(MAX_LIMIT, Math.max(0, finiteNum(a[k])));
+          ledger[a.id] = a;
+        }
         if (savedSettings && typeof savedSettings === 'object') settings = { ...settings, ...savedSettings };
         // 重启恢复：点了生成的绝不自动重跑（生成历史关页即失，片段找不回来）；
         // 没点的回队列。照 Dola 的恢复语义。
@@ -279,8 +288,8 @@
       if (t.charged) return;
       t.charged = true;
       const a = ensureLedger(acctId);
-      a.usedClips = (Number(a.usedClips) || 0) + 1;
-      a.usedSeconds = (Number(a.usedSeconds) || 0) + (t.durationSec || 8);
+      a.usedClips = finiteNum(a.usedClips) + 1;
+      a.usedSeconds = finiteNum(a.usedSeconds) + Math.min(60, Math.max(0, finiteNum(t.durationSec, 8)));
       a.lastUsedAt = Date.now();
       await saveLedger();
     }
@@ -288,8 +297,8 @@
       if (!t.charged) return;
       t.charged = false;
       const a = ensureLedger(acctId);
-      a.usedClips = Math.max(0, (Number(a.usedClips) || 0) - 1);
-      a.usedSeconds = Math.max(0, (Number(a.usedSeconds) || 0) - (t.durationSec || 8));
+      a.usedClips = Math.max(0, finiteNum(a.usedClips) - 1);
+      a.usedSeconds = Math.max(0, finiteNum(a.usedSeconds) - Math.min(60, Math.max(0, finiteNum(t.durationSec, 8))));
       await saveLedger();
     }
 
@@ -351,7 +360,12 @@
           await saveLedger();
         }
         if (result.docUrl) t.docUrl = result.docUrl;
-        if (result.detail) t.detail = result.detail;
+        if (result.detail) { // I12：诊断留存限长（按钮≤30、文本已在页面侧脱敏）
+          const d = result.detail;
+          t.detail = { url: String(d.url || '').slice(0, 120), title: String(d.title || '').slice(0, 60),
+            buttons: Array.isArray(d.buttons) ? d.buttons.slice(0, 30).map(x => String(x).slice(0, 40)) : [],
+            inputs: Array.isArray(d.inputs) ? d.inputs.slice(0, 12).map(x => String(x).slice(0, 60)) : [] };
+        }
         // 失败时把页面按钮清单摘要附进错误，方便用户截图反馈后修选择器
         const btns = result.detail && Array.isArray(result.detail.buttons) ? result.detail.buttons.slice(0, 20) : [];
         if (btns.length && result.error && !result.error.includes('页面按钮')) {
@@ -399,11 +413,15 @@
       const now = Date.now();
       const isMsg = input && !Array.isArray(input) && (input.products || input.redo);
       const items = isMsg ? flattenProducts(input, tasks) : (Array.isArray(input) ? input : []);
+      if (items.length > MAX_BATCH_TASKS) throw Error(`单批最多 ${MAX_BATCH_TASKS} 条 Vids 任务（当前 ${items.length} 条），请分批提交`);
+      if (tasks.length + items.length > MAX_TOTAL_TASKS) throw Error(`Vids 任务总量超过 ${MAX_TOTAL_TASKS} 条，请先清理已完成/失败任务`);
       const batchName = (isMsg ? input.batchName : opts.batchName) || 'Vids批次';
       const batchId = opts.batchId || `vids_b_${now}`;
       const created = [];
+      const seenIds = new Set(tasks.map(t => t.id));
       items.forEach((raw, i) => {
-        const imageIds = Array.isArray(raw.imageIds) ? raw.imageIds.filter(Boolean) : [raw.imageId].filter(Boolean);
+        if (String(raw.prompt || '').length > MAX_PROMPT_CHARS) throw Error(`第 ${i + 1} 条：提示词超过 ${MAX_PROMPT_CHARS} 字符上限`);
+        const imageIds = [...new Set(Array.isArray(raw.imageIds) ? raw.imageIds.filter(Boolean) : [raw.imageId].filter(Boolean))].slice(0, 7);
         const norm = m.normalize({
           mode: raw.mode || opts.mode || input?.settings?.mode,
           aspect: raw.aspect || opts.aspect, duration: raw.duration || opts.duration,
@@ -413,10 +431,13 @@
         if (!v.ok) throw Error(`第 ${i + 1} 条：${v.error}`);
         const productIndex = raw.productIndex ?? i;
         const productName = raw.productName || `任务${productIndex + 1}`;
-        const segIndex = Number(raw.segIndex || 1);
-        const segCount = Number(raw.segCount || 1);
+        const segIndex = Math.min(9999, Math.max(1, Math.floor(finiteNum(raw.segIndex, 1)) || 1));
+        const segCount = Math.min(9999, Math.max(1, Math.floor(finiteNum(raw.segCount, 1)) || 1));
+        let taskId = raw.id || `vids_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`;
+        if (seenIds.has(taskId)) taskId = `vids_${now}_${i}_${Math.random().toString(36).slice(2, 9)}`; // I11：重复 ID 去重换新
+        seenIds.add(taskId);
         created.push({
-          id: raw.id || `vids_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+          id: taskId,
           platform: 'vids',
           batchId: raw.batchId || batchId,
           batchName: raw.batchName || batchName,
@@ -424,8 +445,8 @@
           productName, productNo: productIndex + 1,
           segIndex, segNo: segIndex, segCount, copy: 1,
           segmentName: raw.name || (segCount === 1 ? productName : `${productName}-${segIndex}`),
-          version: Number(raw.version || 1),
-          prompt: String(raw.prompt || '').trim(),
+          version: Math.min(9999, Math.max(1, Math.floor(finiteNum(raw.version, 1)) || 1)),
+          prompt: String(raw.prompt || '').trim().slice(0, MAX_PROMPT_CHARS),
           imageId: imageIds[0] || null, imageIds,
           imageName: raw.imageName || (imageIds.length ? `${imageIds.length}张参考图` : '文生视频'),
           model: norm.model, mode: norm.mode,
@@ -592,8 +613,10 @@
       await load();
       const a = ensureLedger(id);
       if (limit.limitMode === 'clips' || limit.limitMode === 'seconds') a.limitMode = limit.limitMode;
-      if (limit.limitClips != null) a.limitClips = Math.max(0, Math.floor(Number(limit.limitClips) || 0));
-      if (limit.limitSeconds != null) a.limitSeconds = Math.max(0, Math.floor(Number(limit.limitSeconds) || 0));
+      // I11：拒绝 Infinity/NaN 上限，数值钳制在 [0, MAX_LIMIT]
+      const lim = v => { const n = Number(v); if (!Number.isFinite(n)) throw Error('额度上限必须是有限数字'); return Math.min(MAX_LIMIT, Math.max(0, Math.floor(n))); };
+      if (limit.limitClips != null) a.limitClips = lim(limit.limitClips);
+      if (limit.limitSeconds != null) a.limitSeconds = lim(limit.limitSeconds);
       a.limitCustom = true;
       if (a.state === 'quota' && canAfford(a, 3)) { a.state = 'healthy'; a.note = ''; a.error = ''; }
       await saveLedger();

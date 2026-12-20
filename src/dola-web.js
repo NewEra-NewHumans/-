@@ -455,6 +455,64 @@
     try { return JSON.parse(str); } catch (_) { return null; }
   }
 
+  // 判断主机是否为本机/私网/内网/保留地址（I3/I4）：域名解析结果不在此列，靠 HTTPS+白名单/公网主机名防线。
+  function isPrivateOrLocalHost(hostname) {
+    const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.home.arpa')) return true;
+    if (h.includes(':')) { // IPv6 字面量
+      let s = h;
+      const v4m = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+      if (v4m) {
+        const p = v4m[1].split('.').map(Number);
+        if (p.some(n => n > 255)) return true;
+        s = s.slice(0, -v4m[1].length) + ((p[0] << 8) | p[1]).toString(16) + ':' + ((p[2] << 8) | p[3]).toString(16);
+      }
+      const halves = s.split('::');
+      if (halves.length > 2) return true;
+      const left = halves[0] ? halves[0].split(':') : [];
+      const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+      if (halves.length === 1 && left.length !== 8) return true;
+      if (halves.length === 2 && left.length + right.length > 7) return true;
+      const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map(x => parseInt(x || '0', 16));
+      if (groups.length !== 8 || groups.some(n => !Number.isInteger(n) || n < 0 || n > 0xffff)) return true;
+      const a = groups[0], b = groups[1];
+      if (groups.every(n => n === 0)) return true; // ::
+      if (groups.slice(0, 7).every(n => n === 0) && groups[7] === 1) return true; // ::1
+      if ((a & 0xfe00) === 0xfc00) return true; // fc00::/7 唯一本地
+      if ((a & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地
+      if ((a & 0xff00) === 0xff00) return true; // ff00::/8 组播
+      if (a === 0x2001 && b === 0x0db8) return true; // 文档保留地址
+      if (groups.slice(0, 5).every(n => n === 0) && groups[5] === 0xffff) return true; // ::ffff:a.b.c.d 映射地址一律拒绝
+      if (a === 0x0064 && b === 0xff9b) return true; // NAT64 内嵌 IPv4，一律拒绝
+      return false;
+    }
+    if (!h.includes('.')) return true; // 单标签内网主机名（如 intranet、十进制 IP）
+    if (/^[0-9.]+$/.test(h)) { // IPv4 字面量（URL 解析器已把十六进制/八进制形式规范化为点分十进制）
+      const p = h.split('.');
+      if (p.length !== 4 || p.some(x => x === '' || Number(x) > 255)) return true;
+      const a = Number(p[0]), b = Number(p[1]), c = Number(p[2]);
+      return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+        (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+        (a === 203 && b === 0 && c === 113) || a >= 240; // 含 0.0.0.0、CGNAT、链路本地、基准测试/文档/保留段
+    }
+    return false;
+  }
+
+  // I4：Dola 输出视频 URL 校验。已知字节系 CDN 后缀（据 manifest 域名归纳：dola.com、bytevcloudapi.com、vodupload.com、tiktokcdf.com、tiktokcdn.com、byteimg.com）的 http 升级为 https；其余一律强制 https、拒绝私网/内网/本地地址与带用户信息/非 443 端口的地址。待确认：实际播放域名若新增未知 CDN，https 公网地址仍放行（以 https+拒私网为主防线，避免误伤正常下载），确认域名全集后再收紧为硬白名单。
+  function validateDolaVideoUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s.length > 16384 || /[\u0000-\u0020\u007f\\]/.test(s)) return '';
+    let u;
+    try { u = new URL(s); } catch (_) { return ''; }
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    const known = ['dola.com', 'bytevcloudapi.com', 'vodupload.com', 'tiktokcdf.com', 'tiktokcdn.com', 'byteimg.com'].some(x => host === x || host.endsWith('.' + x));
+    if (u.protocol === 'http:' && known) u.protocol = 'https:'; // 已知 CDN 的 http 地址升级为 https，不明来源的 http 直接拒绝
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || isPrivateOrLocalHost(host)) return '';
+    try { if (u.hostname.endsWith('.')) u.hostname = host; } catch (_) {} // 仅去掉尾点，避免改写 IPv6 主机名
+    return u.href;
+  }
+
   function decodeBase64UrlMaybe(val) {
     const s = String(val || '').trim();
     if (!s) return '';
@@ -468,14 +526,18 @@
 
   function extractVideoUrlFromModel(videoObj) {
     if (!videoObj || typeof videoObj !== 'object') return '';
-    const direct = videoObj.download_url || videoObj.play_addr?.url_list?.[0] || videoObj.play_info?.main_url || videoObj.play_url || videoObj.url || '';
-    if (direct && /^https?:\/\//i.test(direct)) return direct;
+    // I4：候选地址逐个过校验（https+拒私网），不安全的跳过、继续试下一个候选/备用地址。
+    const candidates = [videoObj.download_url, videoObj.play_addr?.url_list?.[0], videoObj.play_info?.main_url, videoObj.play_url, videoObj.url];
+    for (const c of candidates) {
+      const u = validateDolaVideoUrl(c);
+      if (u) return u;
+    }
     const vm = typeof videoObj.video_model === 'string' ? safeJson(videoObj.video_model) : videoObj.video_model;
     const vlist = vm?.video_list;
     if (vlist && typeof vlist === 'object') {
       for (const k of Object.keys(vlist)) {
         const entry = vlist[k];
-        const u = decodeBase64UrlMaybe(entry?.main_url) || decodeBase64UrlMaybe(entry?.backup_url_1);
+        const u = validateDolaVideoUrl(decodeBase64UrlMaybe(entry?.main_url)) || validateDolaVideoUrl(decodeBase64UrlMaybe(entry?.backup_url_1));
         if (u) return u;
       }
     }
@@ -846,6 +908,137 @@
       const IMAGEX_REGION = 'us-east-1';
       const PC_VERSION = '3.44.6';
       const VERSION_CODE = '20800';
+      // 判断主机是否为本机/私网/内网/保留地址（I3/I4）：域名解析结果不在此列，靠 HTTPS+白名单/公网主机名防线。
+      function isPrivateOrLocalHost(hostname) {
+        const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+        if (!h || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.home.arpa')) return true;
+        if (h.includes(':')) { // IPv6 字面量
+          let s = h;
+          const v4m = s.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+          if (v4m) {
+            const p = v4m[1].split('.').map(Number);
+            if (p.some(n => n > 255)) return true;
+            s = s.slice(0, -v4m[1].length) + ((p[0] << 8) | p[1]).toString(16) + ':' + ((p[2] << 8) | p[3]).toString(16);
+          }
+          const halves = s.split('::');
+          if (halves.length > 2) return true;
+          const left = halves[0] ? halves[0].split(':') : [];
+          const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+          if (halves.length === 1 && left.length !== 8) return true;
+          if (halves.length === 2 && left.length + right.length > 7) return true;
+          const groups = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right].map(x => parseInt(x || '0', 16));
+          if (groups.length !== 8 || groups.some(n => !Number.isInteger(n) || n < 0 || n > 0xffff)) return true;
+          const a = groups[0], b = groups[1];
+          if (groups.every(n => n === 0)) return true; // ::
+          if (groups.slice(0, 7).every(n => n === 0) && groups[7] === 1) return true; // ::1
+          if ((a & 0xfe00) === 0xfc00) return true; // fc00::/7 唯一本地
+          if ((a & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地
+          if ((a & 0xff00) === 0xff00) return true; // ff00::/8 组播
+          if (a === 0x2001 && b === 0x0db8) return true; // 文档保留地址
+          if (groups.slice(0, 5).every(n => n === 0) && groups[5] === 0xffff) return true; // ::ffff:a.b.c.d 映射地址一律拒绝
+          if (a === 0x0064 && b === 0xff9b) return true; // NAT64 内嵌 IPv4，一律拒绝
+          return false;
+        }
+        if (!h.includes('.')) return true; // 单标签内网主机名（如 intranet、十进制 IP）
+        if (/^[0-9.]+$/.test(h)) { // IPv4 字面量（URL 解析器已把十六进制/八进制形式规范化为点分十进制）
+          const p = h.split('.');
+          if (p.length !== 4 || p.some(x => x === '' || Number(x) > 255)) return true;
+          const a = Number(p[0]), b = Number(p[1]), c = Number(p[2]);
+          return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+            (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+            (a === 203 && b === 0 && c === 113) || a >= 240; // 含 0.0.0.0、CGNAT、链路本地、基准测试/文档/保留段
+        }
+        return false;
+      }
+
+      // I4：Dola 输出视频 URL 校验。已知字节系 CDN 后缀（据 manifest 域名归纳：dola.com、bytevcloudapi.com、vodupload.com、tiktokcdf.com、tiktokcdn.com、byteimg.com）的 http 升级为 https；其余一律强制 https、拒绝私网/内网/本地地址与带用户信息/非 443 端口的地址。待确认：实际播放域名若新增未知 CDN，https 公网地址仍放行（以 https+拒私网为主防线，避免误伤正常下载），确认域名全集后再收紧为硬白名单。
+      function validateDolaVideoUrl(raw) {
+        const s = String(raw || '').trim();
+        if (!s || s.length > 16384 || /[\u0000-\u0020\u007f\\]/.test(s)) return '';
+        let u;
+        try { u = new URL(s); } catch (_) { return ''; }
+        const host = u.hostname.toLowerCase().replace(/\.$/, '');
+        const known = ['dola.com', 'bytevcloudapi.com', 'vodupload.com', 'tiktokcdf.com', 'tiktokcdn.com', 'byteimg.com'].some(x => host === x || host.endsWith('.' + x));
+        if (u.protocol === 'http:' && known) u.protocol = 'https:'; // 已知 CDN 的 http 地址升级为 https，不明来源的 http 直接拒绝
+        if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || isPrivateOrLocalHost(host)) return '';
+        try { if (u.hostname.endsWith('.')) u.hostname = host; } catch (_) {} // 仅去掉尾点，避免改写 IPv6 主机名
+        return u.href;
+      }
+
+      // I21：响应体限长读取。先看 Content-Length 预检，再用 reader 逐块累计，超限立即取消并报错；
+      // JSON/文本类上限调用方传入（常规 20MB，足够容纳大 JSON/SSE，又能挡住无限大响应吃光内存）。
+      async function readLimitedText(res, maxBytes, label) {
+        const cl = Number(res?.headers?.get?.('content-length'));
+        if (Number.isFinite(cl) && cl > maxBytes) {
+          try { await res.body?.cancel?.(); } catch (_) {}
+          throw Error(`${label}响应过大：Content-Length ${cl} 超过 ${maxBytes} 字节上限，已取消读取`);
+        }
+        if (res?.body?.getReader) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let total = 0, text = '';
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const chunk = value instanceof Uint8Array ? value : new Uint8Array(value || []);
+              total += chunk.byteLength;
+              if (total > maxBytes) {
+                try { await reader.cancel(); } catch (_) {}
+                throw Error(`${label}响应过大：已读超过 ${maxBytes} 字节上限，已取消读取`);
+              }
+              text += decoder.decode(chunk, { stream: true });
+            }
+          } finally { try { reader.releaseLock?.(); } catch (_) {} }
+          return text + decoder.decode();
+        }
+        const text = typeof res?.text === 'function' ? await res.text() : '';
+        if (new TextEncoder().encode(text).length > maxBytes) throw Error(`${label}响应过大：超过 ${maxBytes} 字节上限，已拒绝`);
+        return text;
+      }
+      async function readLimitedJson(res, maxBytes, label) {
+        return JSON.parse(await readLimitedText(res, maxBytes, label));
+      }
+
+      // I3：上传主机校验。prepare_upload / ApplyImageUpload 返回的 uploadDomain、UploadHost 是上游可控字符串，
+      // 之前直接拼进 URL 并带上 AWS 签名头 / TOS Authorization，一旦被污染就会把凭证发给任意主机。
+      // 现要求：只接受裸主机名或 http(s)://主机名（最终一律用 https），含路径/端口/用户信息/查询串一律拒绝，
+      // 且主机后缀必须在白名单内（据 manifest 现有字节系域名归纳）。待确认：若新区域返回白名单外域名，
+      // 会明确报错拒绝上传，届时核实域名归属后再加入白名单，不要放宽为任意主机。
+      const UPLOAD_HOST_SUFFIXES = ['bytevcloudapi.com', 'vodupload.com', 'tiktokcdf.com', 'tiktokcdn.com', 'byteimg.com', 'dola.com'];
+      function parseUploadHost(raw, label) {
+        const s = String(raw || '').trim();
+        if (!s || s.length > 255 || /[\u0000-\u0020\u007f\\]/.test(s)) throw Error(`${label}不合法，已拒绝上传`);
+        if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^https?:\/\//i.test(s)) throw Error(`${label}协议不合法，已拒绝上传`);
+        const rest = s.replace(/^https?:\/\//i, '');
+        if (rest.startsWith('/')) throw Error(`${label}不合法，已拒绝上传`);
+        let u;
+        try { u = new URL('https://' + rest); } catch (_) { throw Error(`${label}不合法，已拒绝上传`); }
+        if (u.username || u.password || u.port || u.search || u.hash || (u.pathname && u.pathname !== '/')) {
+          throw Error(`${label}含路径/端口/用户信息，已拒绝上传`);
+        }
+        const host = u.hostname.toLowerCase().replace(/\.$/, '');
+        if (isPrivateOrLocalHost(host) || !UPLOAD_HOST_SUFFIXES.some(x => host === x || host.endsWith('.' + x))) {
+          throw Error(`${label}不在白名单内（${host.slice(0, 80)}），已拒绝上传`);
+        }
+        return host;
+      }
+      // I3：StoreUri 逐段编码后拼路径。拒绝绝对 URL、.. / . 段（含 %2e%2e 等编码形式）、空段、控制字符、反斜杠与 ?#。
+      function encodeStoreUri(raw) {
+        const s = String(raw || '').trim();
+        if (!s || s.length > 1024 || /[\u0000-\u001f\u007f\\?#]/.test(s) || s.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(s)) { // 空格等普通字符逐段编码，不拒绝
+          throw Error('StoreUri 不合法，已拒绝上传');
+        }
+        const parts = s.split('/');
+        if (parts.some(x => !x)) throw Error('StoreUri 含空段，已拒绝上传');
+        return parts.map(seg => {
+          let dec;
+          try { dec = decodeURIComponent(seg); } catch (_) { throw Error('StoreUri 编码不合法，已拒绝上传'); }
+          if (dec === '.' || dec === '..' || /[\u0000-\u001f\u007f/\\]/.test(dec)) throw Error('StoreUri 含 .. 或非法段，已拒绝上传');
+          return encodeURIComponent(seg);
+        }).join('/');
+      }
 
       // Check DOM for region restriction or captcha challenge first
       const path = location.pathname || '';
@@ -967,7 +1160,7 @@
           // 网络错误写上是哪台服务器，方便看出是不是缺访问权限（manifest.json 的 permissions）
           const res = await fetch(urlStr, o).catch(e => { throw Error(`${String(e && e.message || e)}（${(() => { try { return new URL(urlStr).host; } catch (_) { return urlStr.slice(0, 60); } })()}）`); });
           const loginHeader = res.headers.get('x-tt-agw-login') || '';
-          const text = await res.text();
+          const text = await readLimitedText(res, 20 * 1024 * 1024, 'Dola 页面请求'); // I21：JSON/SSE 响应上限 20MB
           let json = null;
           try { json = JSON.parse(text); } catch (_) {}
           return { status: res.status, ok: res.ok, loginHeader, text, json };
@@ -1022,10 +1215,51 @@
                   const ok = Boolean(resp.ok);
                   let lh = '';
                   try { lh = String((resp.headers && resp.headers.get('x-tt-agw-login')) || ''); } catch (_) {}
-                  W.Promise.resolve(resp.text()).then(
-                    exportFunction(txt => { finishOk(st, ok, lh, String(txt || '')); }, W),
-                    exportFunction(e2 => { finishErr(String((e2 && e2.message) || e2 || '读取响应失败')); }, W)
-                  );
+                  // I21：页面 realm 响应同样限长（20MB）。先 Content-Length 预检，再 reader 逐块累计、超限取消；
+                  // 用 exportFunction 回调递归推进，避免跨 compartment 直接 .then 页面 Promise。
+                  const MAX_BYTES = 20 * 1024 * 1024;
+                  let cl = NaN;
+                  try { cl = Number(resp.headers && resp.headers.get('content-length')); } catch (_) {}
+                  if (Number.isFinite(cl) && cl > MAX_BYTES) {
+                    try { const cp = resp.body && resp.body.cancel && resp.body.cancel(); if (cp && cp.catch) cp.catch(() => {}); } catch (_) {}
+                    finishErr(`Dola 页面请求响应过大：Content-Length ${cl} 超过 ${MAX_BYTES} 字节上限，已取消读取`);
+                    return;
+                  }
+                  let reader = null;
+                  try { reader = resp.body && resp.body.getReader ? resp.body.getReader() : null; } catch (_) {}
+                  if (!reader) { // 无流式读取时退回 text()，读完再按字节数校验（仍拒绝超限内容）
+                    W.Promise.resolve(resp.text()).then(
+                      exportFunction(txt => {
+                        const s = String(txt || '');
+                        if (new TextEncoder().encode(s).length > MAX_BYTES) finishErr(`Dola 页面请求响应过大：超过 ${MAX_BYTES} 字节上限，已拒绝`);
+                        else finishOk(st, ok, lh, s);
+                      }, W),
+                      exportFunction(e2 => { finishErr(String((e2 && e2.message) || e2 || '读取响应失败')); }, W)
+                    );
+                    return;
+                  }
+                  const decoder = new TextDecoder();
+                  let total = 0, text = '';
+                  const step = exportFunction(result => {
+                    try {
+                      if (!result || result.done) { finishOk(st, ok, lh, text + decoder.decode()); return; }
+                      const chunk = result.value instanceof Uint8Array ? result.value : new Uint8Array(result.value || []);
+                      total += chunk.byteLength;
+                      if (total > MAX_BYTES) {
+                        try { const cp = reader.cancel && reader.cancel(); if (cp && cp.catch) cp.catch(() => {}); } catch (_) {}
+                        finishErr(`Dola 页面请求响应过大：已读超过 ${MAX_BYTES} 字节上限，已取消读取`);
+                        return;
+                      }
+                      text += decoder.decode(chunk, { stream: true });
+                      next();
+                    } catch (e3) { finishErr(String((e3 && e3.message) || e3 || '读取响应失败')); }
+                  }, W);
+                  const fail = exportFunction(e2 => { finishErr(String((e2 && e2.message) || e2 || '读取响应失败')); }, W);
+                  const next = () => {
+                    try { W.Promise.resolve(reader.read()).then(step, fail); }
+                    catch (e4) { finishErr(String((e4 && e4.message) || e4 || '读取响应失败')); }
+                  };
+                  next();
                 } catch (e1) {
                   finishErr(String((e1 && e1.message) || e1 || '解析响应头失败'));
                 }
@@ -1459,7 +1693,7 @@
             throw Error(`prepare_upload 未返回上传凭证 (HTTP ${prep.status}: ${prep.text?.slice(0, 120) || ''})`);
           }
           const serviceId = uploadInfo.service_id || tokenObj.service_id || 'uo7y4d541q';
-          const uploadDomain = (uploadInfo.upload_host || uploadInfo.upload_domain || tokenObj.upload_host || tokenObj.upload_domain || 'imagex-us-east-1.bytevcloudapi.com').replace(/^https?:\/\//, '');
+          const uploadDomain = parseUploadHost(uploadInfo.upload_host || uploadInfo.upload_domain || tokenObj.upload_host || tokenObj.upload_domain || 'imagex-us-east-1.bytevcloudapi.com', 'Dola 上传域名'); // I3：白名单校验后再拼 URL
 
           // Step 2: ApplyImageUpload
           const sRand = Math.random().toString(36).slice(2, 13);
@@ -1489,15 +1723,16 @@
           });
           const addr = applyRes.json?.Result?.InnerUploadAddress?.UploadNodes?.[0] || applyRes.json?.Result?.UploadAddress;
           const storeInfo = addr?.StoreInfos?.[0];
-          const uploadHostTos = addr?.UploadHost || addr?.UploadHosts?.[0];
+          const uploadHostTosRaw = addr?.UploadHost || addr?.UploadHosts?.[0];
           const sessionKey = addr?.SessionKey;
-          if (!storeInfo?.StoreUri || !storeInfo?.Auth || !uploadHostTos || !sessionKey) {
+          if (!storeInfo?.StoreUri || !storeInfo?.Auth || !uploadHostTosRaw || !sessionKey) {
             throw Error(`ApplyImageUpload 缺少 StoreUri/SessionKey`);
           }
 
           // Step 3: Upload binary to TOS with CRC32 (uses extension content-script native fetch + Blob)
           const crcHex = crc32Hex(bytes);
-          const tosUrl = `https://${uploadHostTos}/upload/v1/${storeInfo.StoreUri}`;
+          const uploadHostTos = parseUploadHost(uploadHostTosRaw, 'Dola TOS 上传主机'); // I3：白名单校验后再带 Authorization 请求
+          const tosUrl = `https://${uploadHostTos}/upload/v1/${encodeStoreUri(storeInfo.StoreUri)}`; // I3：StoreUri 逐段编码、拒绝 .. 段
           const blob = new Blob([bytes], { type: 'application/octet-stream' });
           const tosRes = await fetch(tosUrl, {
             method: 'POST',
@@ -1510,7 +1745,9 @@
             credentials: 'omit',
             ...(typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(45000) } : {})
           }).catch(e => { throw Error(`TOS 上传：${String(e && e.message || e)}（${uploadHostTos}）`); });
-          const tosJson = await tosRes.json().catch(() => null);
+          let tosJson = null;
+          try { tosJson = await readLimitedJson(tosRes, 2 * 1024 * 1024, 'Dola TOS 上传'); } // I21：TOS 返回小 JSON，上限 2MB
+          catch (e) { if (/响应过大/.test(String(e && e.message || e))) throw e; tosJson = null; }
           if (!tosRes.ok || (tosJson?.code != null && Number(tosJson.code) !== 2000 && Number(tosJson.code) !== 0)) {
             throw Error(`TOS 上传失败 (HTTP ${tosRes.status})`);
           }
@@ -1982,8 +2219,9 @@
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ vid })
       });
-      const playUrl = r.json?.data?.play_info?.main_url || r.json?.data?.download_url || r.json?.data?.play_url || '';
-      if (!playUrl) return { error: '未能从 get_play_info 获取原生视频地址', code: 'upstream_failed' };
+      const playUrlRaw = r.json?.data?.play_info?.main_url || r.json?.data?.download_url || r.json?.data?.play_url || '';
+      const playUrl = validateDolaVideoUrl(playUrlRaw); // I4：https+拒私网，已知 CDN 的 http 升级为 https
+      if (!playUrl) return { error: '未能从 get_play_info 获取原生视频地址（或地址非 HTTPS/指向内网，已拒绝）', code: 'upstream_failed' };
       return { data: { videoUrl: playUrl } };
     }
 
@@ -2154,6 +2392,8 @@
     genericReply,
     parseBalanceTexts,
     analyzeChain,
+    validateDolaVideoUrl,
+    isPrivateOrLocalHost,
     pageRequest,
     createTransport
   };

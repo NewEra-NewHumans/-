@@ -13,8 +13,37 @@
  * 1. 打开 https://script.google.com 新建项目，清空原代码并粘贴本脚本，按 Ctrl+S 保存
  * 2. 点击右上角「部署」→「新建部署」→ 类型选「网页应用 (Web App)」
  * 3. 执行身份选「我」，谁可以访问选「任何人」，点击部署并授权 Google Drive 权限
- * 4. 复制生成的 https://script.google.com/macros/s/.../exec 链接粘贴到软件「设置 → AI 控制与 Google 网盘」
+ * 4. 【必填】左侧「项目设置 → 脚本属性」新增属性 BAM_SECRET，值填软件设置里生成的
+ *    网盘密钥（与软件里保存的 secret 完全一致）。未设置 BAM_SECRET 时本脚本拒绝一切请求。
+ * 5. 复制生成的 https://script.google.com/macros/s/.../exec 链接粘贴到软件「设置 → AI 控制与 Google 网盘」
+ * 注意：改过代码或脚本属性后，必须「部署 → 管理部署 → 编辑 → 新版本」重新部署才生效。
  */
+function secretOk_(given, expected) {
+  var a = String(given || ''), b = String(expected || '');
+  if (!a || !b || a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function isUnderRootFolder_(file, rootName) {
+  // 安全修复：下载/分享只许本软件根文件夹内的文件，沿父文件夹向上核对。
+  var want = String(rootName || 'FlowBrowserVideos');
+  var seen = {};
+  var queue = [file];
+  for (var depth = 0; depth < 12 && queue.length; depth++) {
+    var next = [];
+    for (var i = 0; i < queue.length; i++) {
+      var parents = queue[i].getParents();
+      while (parents.hasNext()) {
+        var p = parents.next();
+        if (p.getName() === want) return true;
+        if (!seen[p.getId()]) { seen[p.getId()] = 1; next.push(p); }
+      }
+    }
+    queue = next;
+  }
+  return false;
+}
 function ensureFolderPath_(pathStr, shareAnyone) {
   var parts = String(pathStr || 'FlowBrowserVideos').split('/').map(function(s){ return s.trim(); }).filter(Boolean);
   var cur = DriveApp.getRootFolder();
@@ -32,7 +61,12 @@ function doPost(e) {
   try {
     var req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     var expectedKey = PropertiesService.getScriptProperties().getProperty('BAM_SECRET') || '';
-    if (expectedKey && req.secret !== expectedKey) {
+    // 安全修复（L6）：secret 校验不可跳过。未配置 BAM_SECRET 直接拒绝，
+    // 避免部署链接泄露后任何人都能借此读写网盘。
+    if (!expectedKey) {
+      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'BAM_SECRET not configured: set script property BAM_SECRET and redeploy a new version' })).setMimeType(ContentService.MimeType.JSON);
+    }
+    if (!secretOk_(req.secret, expectedKey)) {
       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: 'secret mismatch' })).setMimeType(ContentService.MimeType.JSON);
     }
     var action = String(req.action || 'ping');
@@ -78,6 +112,7 @@ function doPost(e) {
       var fid = String(req.fileId || '');
       if (!fid) throw new Error('missing fileId');
       var f = DriveApp.getFileById(fid);
+      if (!isUnderRootFolder_(f, req.rootFolder)) throw new Error('file is outside the app root folder');
       if (req.shareLink !== false) {
         try { f.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e2) {}
       }
@@ -176,6 +211,7 @@ function doPost(e) {
       var dlId = String(req.fileId || '');
       if (!dlId) throw new Error('missing fileId');
       var df = DriveApp.getFileById(dlId);
+      if (!isUnderRootFolder_(df, req.rootFolder)) throw new Error('file is outside the app root folder');
       var blob = df.getBlob();
       return ContentService.createTextOutput(JSON.stringify({
         ok: true,
@@ -196,6 +232,30 @@ function doPost(e) {
     return /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i.test(cleaned) ? `_${cleaned}` : cleaned;
   };
   const cleanDrivePath = p => String(p || '').replace(/\\/g, '/').split('/').map(cleanSeg).filter(Boolean).join('/');
+
+  // 安全修复（L6/L11）：Apps Script 链接只许 script.google.com 官方部署地址，
+  // 防止把 secret 发给任意 HTTPS 站点；返回的 resumable uploadUrl 只许 *.googleapis.com。
+  const GAS_URL_RE = /^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec(?:[?#].*)?$/i;
+  function isValidGasUrl(u) { return GAS_URL_RE.test(String(u || '').trim()); }
+  function assertDriveUploadUrl(u) {
+    let parsed;
+    try { parsed = new URL(String(u || '')); } catch (_) { throw Error('安全拦截：网盘上传地址无效'); }
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || !(host === 'googleapis.com' || host.endsWith('.googleapis.com'))) {
+      throw Error('安全拦截：网盘上传地址仅允许 *.googleapis.com');
+    }
+    return String(u);
+  }
+  function generateGasSecret() {
+    // 安全修复（L17）：只许 crypto.getRandomValues，无安全随机源直接报错。
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+      throw Error('当前环境无安全随机源（crypto.getRandomValues），拒绝生成网盘密钥');
+    }
+    const b = new Uint8Array(24);
+    crypto.getRandomValues(b);
+    return 'gas_' + [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  }
+  const GAS_SECRET_HINT = 'Apps Script 网盘桥必须设置密钥：请在软件设置里生成/填写网盘密钥，把同一密钥填入 Apps Script「项目设置 → 脚本属性」BAM_SECRET，并重新部署新版本（部署 → 管理部署 → 编辑 → 新版本）后再试。旧部署未设置 BAM_SECRET 的会被拒绝，这是为了防止部署链接泄露后被他人借用网盘。';
 
   function assertSafeLocalMirrorDir(raw) {
     const s = String(raw || '').trim();
@@ -290,8 +350,9 @@ function doPost(e) {
       if (patch.rootFolder !== undefined) next.rootFolder = cleanDrivePath(patch.rootFolder) || 'FlowBrowserVideos';
       if (patch.gasUrl !== undefined) {
         const gu = String(patch.gasUrl || '').trim();
-        if (gu && !/^https:\/\//i.test(gu) && !/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(gu)) {
-          throw Error('安全限制：Apps Script 部署链接必须使用 HTTPS 地址');
+        // 安全修复（L11）：gasUrl 只许 script.google.com 官方部署链接，secret 不外发。
+        if (gu && !isValidGasUrl(gu)) {
+          throw Error('安全限制：Apps Script 部署链接必须是 https://script.google.com/macros/s/.../exec 官方地址');
         }
         next.gasUrl = gu;
       }
@@ -355,6 +416,19 @@ function doPost(e) {
         };
       }
 
+      // 安全修复（L6）：保存 Apps Script 配置时若还没有 secret，自动生成一个并随本次
+      // 返回值交给界面展示（只展示这一次），用户须把它填入脚本属性 BAM_SECRET 并重新部署。
+      // 已有 secret 的存量配置沿用不变。主密码未解锁时不生成，避免密钥无处安放。
+      let gasSetupSecret = '';
+      const hasGasSecretNow = !!(nextGasPlain || next.gasSecret || next.inVaultGas);
+      if (next.mode === 'apps_script' && next.gasUrl && !hasGasSecretNow && patch.gasSecret === undefined && (!useVault || vaultHooks.isUnlocked())) {
+        gasSetupSecret = generateGasSecret();
+        nextGasPlain = gasSetupSecret;
+        touchedSecret = true;
+        if (useVault) { next.inVaultGas = true; next.gasSecret = ''; }
+        else next.gasSecret = await V.enc(gasSetupSecret);
+        unlockedSecrets = { ...unlockedSecrets, gasSecret: gasSetupSecret };
+      }
       if (next.mode === 'apps_script' && next.gasUrl && patch.enabled === undefined) next.enabled = true;
       if (next.mode === 'oauth' && (next.oauthRefreshToken || next.inVaultOAuth) && patch.enabled === undefined) next.enabled = true;
       if (next.mode === 'rclone' && next.rcloneRemote && patch.enabled === undefined) next.enabled = true;
@@ -373,11 +447,14 @@ function doPost(e) {
       }
       notify();
       void scanAndPump();
-      return publicConfig();
+      const out = publicConfig();
+      if (gasSetupSecret) { out.gasSetupSecret = gasSetupSecret; out.gasSetupHint = GAS_SECRET_HINT; }
+      return out;
     }
 
     function isConfigured() {
-      if (cfg.mode === 'apps_script') return /^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec\b/i.test(cfg.gasUrl || '');
+      // 安全修复（L6）：未配 secret 时 apps_script 视为未配置，不再无鉴权调用。
+      if (cfg.mode === 'apps_script') return isValidGasUrl(cfg.gasUrl) && !!(cfg.gasSecret || cfg.inVaultGas || unlockedSecrets.gasSecret);
       if (cfg.mode === 'oauth') return !!(cfg.oauthClientId && (cfg.oauthRefreshToken || cfg.inVaultOAuth || unlockedSecrets.oauthRefreshToken));
       if (cfg.mode === 'rclone') return /^[A-Za-z0-9_.-]+:.+/.test(cfg.rcloneRemote || '');
       return false;
@@ -393,6 +470,8 @@ function doPost(e) {
         shareLink: cfg.shareLink !== false,
         gasUrl: cfg.gasUrl || '',
         hasGasSecret: !!(cfg.gasSecret || cfg.inVaultGas || unlockedSecrets.gasSecret),
+        gasSecretRequired: cfg.mode === 'apps_script',
+        gasSetupHint: (cfg.mode === 'apps_script' && !(cfg.gasSecret || cfg.inVaultGas || unlockedSecrets.gasSecret)) ? GAS_SECRET_HINT : '',
         oauthClientId: cfg.oauthClientId || '',
         hasOAuthSecret: !!(cfg.oauthClientSecret || unlockedSecrets.oauthClientSecret),
         hasOAuthToken: !!(cfg.oauthRefreshToken || cfg.inVaultOAuth || unlockedSecrets.oauthRefreshToken),
@@ -583,6 +662,7 @@ function doPost(e) {
     }
 
     async function streamLocalVideoToResumableUrl(localPath, uploadUrl, onProgress) {
+      assertDriveUploadUrl(uploadUrl); // 安全修复（L11）：PUT 前校验主机白名单
       const helperBase = root.BAM_HELPER_ORIGIN || 'http://127.0.0.1:19773';
       const baseVideoUrl = `${helperBase}/video?path=${encodeURIComponent(localPath)}&ext=${encodeURIComponent(extOrig())}`;
       const headRes = await fetch(baseVideoUrl, { method: 'HEAD', signal: AbortSignal.timeout(10000) });
@@ -664,11 +744,14 @@ function doPost(e) {
 
     async function callGas(payload) {
       if (!cfg.gasUrl) throw Error('尚未填写 Google Apps Script 部署链接');
+      if (!isValidGasUrl(cfg.gasUrl)) throw Error('安全限制：Apps Script 部署链接必须是 https://script.google.com/macros/s/.../exec 官方地址');
       let secret = unlockedSecrets.gasSecret || '';
       if (!secret && cfg.inVaultGas && !vaultHooks.isUnlocked()) {
         throw Error('主密码未解锁，无法读取 Google 网盘密钥');
       }
       if (!secret && cfg.gasSecret) secret = await V.dec(cfg.gasSecret);
+      // 安全修复（L6）：没有 secret 直接拒绝调用并给出重新部署引导，不再无鉴权请求。
+      if (!secret) throw Error(GAS_SECRET_HINT);
       const r = await fetch(cfg.gasUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -697,7 +780,7 @@ function doPost(e) {
           shareLink: cfg.shareLink !== false
         });
         return {
-          uploadUrl: init.uploadUrl,
+          uploadUrl: assertDriveUploadUrl(init.uploadUrl),
           folderUrl: init.folderUrl || '',
           folderPath,
           fileName,
@@ -707,7 +790,7 @@ function doPost(e) {
             let viewUrl = fileId ? `https://drive.google.com/file/d/${fileId}/view?usp=sharing` : (uploadedMeta.webViewLink || '');
             let downloadUrl = fileId ? `https://drive.google.com/uc?id=${fileId}&export=download` : (uploadedMeta.webContentLink || '');
             if (fileId && cfg.shareLink !== false) {
-              const fin = await callGas({ action: 'finalize_file', fileId, shareLink: true }).catch(() => null);
+              const fin = await callGas({ action: 'finalize_file', fileId, shareLink: true, rootFolder: cfg.rootFolder || 'FlowBrowserVideos' }).catch(() => null);
               if (fin?.viewUrl) viewUrl = fin.viewUrl;
               if (fin?.downloadUrl) downloadUrl = fin.downloadUrl;
             }
@@ -734,7 +817,7 @@ function doPost(e) {
           throw Error(`初始化 Google Drive 云端直传会话失败（HTTP ${initRes.status}）`);
         }
         return {
-          uploadUrl,
+          uploadUrl: assertDriveUploadUrl(uploadUrl),
           folderUrl: folder.url || '',
           folderPath,
           fileName,
@@ -906,7 +989,7 @@ function doPost(e) {
         }
       }
       if (cfg.mode === 'apps_script' && isConfigured()) {
-        const res = await callGas({ action: 'download_file', fileId }).catch(() => null);
+        const res = await callGas({ action: 'download_file', fileId, rootFolder: cfg.rootFolder || 'FlowBrowserVideos' }).catch(() => null);
         if (res?.ok && res.base64) {
           const bin = atob(String(res.base64).replace(/\s+/g, ''));
           const bytes = new Uint8Array(bin.length);
@@ -990,7 +1073,7 @@ function doPost(e) {
         let viewUrl = fileId ? `https://drive.google.com/file/d/${fileId}/view?usp=sharing` : (uploadedMeta.webViewLink || '');
         let downloadUrl = fileId ? `https://drive.google.com/uc?id=${fileId}&export=download` : (uploadedMeta.webContentLink || '');
         if (fileId && cfg.shareLink !== false) {
-          const fin = await callGas({ action: 'finalize_file', fileId, shareLink: true }).catch(() => null);
+          const fin = await callGas({ action: 'finalize_file', fileId, shareLink: true, rootFolder: cfg.rootFolder || 'FlowBrowserVideos' }).catch(() => null);
           if (fin?.viewUrl) viewUrl = fin.viewUrl;
           if (fin?.downloadUrl) downloadUrl = fin.downloadUrl;
         }
@@ -1436,6 +1519,13 @@ function doPost(e) {
       if (op === 'state' || op === 'getConfig') return publicConfig();
       if (op === 'saveConfig') return saveConfig(msg.config || msg);
       if (op === 'test') return testConnection();
+      if (op === 'generateGasSecret') {
+        // 安全修复（L6）：界面可主动生成/轮换网盘密钥；返回值只给本次调用方展示，
+        // 用户须同步填入脚本属性 BAM_SECRET 并重新部署新版本，旧 secret 随即失效。
+        const fresh = generateGasSecret();
+        const out = await saveConfig({ gasSecret: fresh });
+        return { ...out, gasSetupSecret: fresh, gasSetupHint: GAS_SECRET_HINT };
+      }
       if (op === 'oauthStart') return startOAuthFlow(msg);
       if (op === 'upload') return enqueueUpload(msg);
       if (op === 'setBatchPolicy') {
@@ -1478,7 +1568,7 @@ function doPost(e) {
       };
       let dirty = false;
       const secGasUrl = String(sec.gasUrl || '').trim();
-      if (secGasUrl && !cfg.gasUrl && /^https:\/\//i.test(secGasUrl)) {
+      if (secGasUrl && !cfg.gasUrl && isValidGasUrl(secGasUrl)) {
         cfg.gasUrl = secGasUrl;
         dirty = true;
       }

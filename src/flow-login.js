@@ -742,6 +742,47 @@
     return { waiting: true, step: '等待页面响应（' + url.replace(/^https?:\/\//, '').slice(0, 45) + '）' };
   }
 
+  // 安全（C3）：凭据按 URL 阶段最小化下发。白名单与 pageStepInTab 入口校验保持一致；
+  // 非白名单只注入探活脚本（连 pageStep 源码都不下发），白名单内也只给当前阶段真正用到的字段：
+  // 邮箱只在选账号/输邮箱页、密码只在 challenge/pwd、TOTP 码只在 challenge/totp，其余阶段一律不带凭据。
+  // totpSecret 只是「有没有 2FA 密钥」的布尔值，不是密钥本身，各阶段都可下发。
+  const LOGIN_TRUSTED_HOSTS = new Set(['accounts.google.com', 'gds.google.com', 'myaccount.google.com', 'flow.google.com', 'labs.google']);
+  function loginStageForUrl(rawUrl) {
+    let u;
+    try { u = new URL(String(rawUrl || '')); } catch (_) { return { trusted: false, stage: 'probe', host: '' }; }
+    const host = u.hostname.toLowerCase();
+    if (u.protocol !== 'https:' || !LOGIN_TRUSTED_HOSTS.has(host)) return { trusted: false, stage: 'probe', host };
+    if (host !== 'accounts.google.com') return { trusted: true, stage: 'none', host };
+    const p = u.pathname;
+    if (/accountchooser/i.test(p) || p.includes('signin/identifier') || p.includes('ServiceLogin') || p.includes('signin/oauth/id')) {
+      return { trusted: true, stage: 'email', host };
+    }
+    if (p.includes('challenge/pwd')) return { trusted: true, stage: 'password', host };
+    if (p.includes('challenge/totp')) return { trusted: true, stage: 'totp', host };
+    return { trusted: true, stage: 'none', host };
+  }
+
+  // 安全（C15）：日志/状态/快照脱敏。邮箱只留首字母+域名（够定位账号、不暴露完整邮箱）；
+  // URL 路径里长随机串（项目 ID/token 段）整段遮掉，普通路径词（signin/challenge 等）保留便于排障；
+  // 已知明文秘密（密码/2FA 密钥）若意外出现在文本里也整串替换，绝不进日志。
+  const maskEmailText = s => String(s ?? '').replace(/[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, (m, d) => m[0] + '***@' + d);
+  const isTokenSegment = seg => {
+    let s = seg;
+    try { s = decodeURIComponent(seg); } catch (_) {}
+    return s.length >= 16 && /^[A-Za-z0-9._~+-]+$/.test(s) && /[0-9]/.test(s) && /[A-Za-z]/.test(s);
+  };
+  function maskLoginText(s, secrets = []) {
+    let out = String(s ?? '');
+    for (const sec of secrets) {
+      const v = String(sec || '');
+      if (v.length >= 4) out = out.split(v).join('[REDACTED]');
+    }
+    out = maskEmailText(out);
+    out = out.replace(/(\bhttps?:\/\/[^\s?#\"'<>)\]}]+)(?:\?[^\s#\"'<>)\]}]*)?(?:#[^\s\"'<>)\]}]*)?/gi, '$1');
+    out = out.replace(/\/([A-Za-z0-9._~%+-]{16,})/g, (m, seg) => (isTokenSegment(seg) ? '/[REDACTED]' : m));
+    return out;
+  }
+
   // Only ONE captcha tab may be brought to the front at a time so multiple concurrent logins never fight for focus.
   let activeManualTabId = null;
 
@@ -763,11 +804,13 @@
     };
     // What the page shows right now (for the log when a sign-in gets stuck): accounts listed, buttons, first text.
     const snapshot = async () => {
+      // 安全（C15）：非可信登录域名不抓页面文本（避免把第三方页面内容/邮箱写进日志），可信页抓回后也先脱敏。
+      if (!loginStageForUrl(lastUrl).trusted) return '；页面：（非可信登录域名，未抓取页面内容）';
       const [s] = await api.tabs.executeScript(tabId, { code: `(() => { const v = e => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
         const ids = [...document.querySelectorAll('[data-identifier],[data-email]')].filter(v).map(e => (e.getAttribute('data-identifier') || e.getAttribute('data-email')) + (/(已退出|signed out|登出)/i.test(e.textContent || '') ? '(已退出)' : ''));
         const btns = [...document.querySelectorAll('button,[role=button],[role=link]')].filter(v).map(e => (e.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 24)).filter(Boolean).slice(0, 8);
         return '账号:' + (ids.join(',') || '无') + ' | 按钮:' + btns.join('/') + ' | ' + (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 140); })()` }).catch(() => ['']);
-      return s ? '；页面：' + s : '';
+      return s ? '；页面：' + maskLoginText(s, [password, twoFactorCode]) : '';
     };
     let lastUrl = '', sameUrlCount = 0, pwdTries = 0, pwdRejects = 0, pwdRetry = false, totpTries = 0, totpRejects = 0, totpRetry = false;
     let lastActedUrl = '', lastActedAt = 0, focusedForManual = false, scTried = false, iapTried = false;
@@ -795,28 +838,68 @@
           sameUrlCount++;
         }
 
-        let totpCode = '';
-        if (twoFactorCode && (curUrl.includes('challenge/totp') || curUrl.includes('accounts.google.com'))) {
-          try { totpCode = await totp(twoFactorCode); } catch (e) { throw Error(e.message || '2FA 密钥无效'); }
-        }
-
         // Password page: Google can take a long time to answer; do not retype too soon unless the box was wiped empty.
         const elapsedSinceAct = Date.now() - lastActedAt;
         const cooldownMs = curUrl.includes('challenge/totp') ? 5500 : curUrl.includes('challenge/pwd') ? 12000 : 5000;
         const skipAct = (curUrl === lastActedUrl) && (elapsedSinceAct < cooldownMs);
         const pwdCooldownShort = (curUrl === lastActedUrl) && (elapsedSinceAct < 3500);
 
-        let res = null;
-        try {
+        // 安全（C3）：按当前 URL 阶段只下发需要的字段；TOTP 码也只在真正要填的那一轮才生成。
+        const stageInfo = loginStageForUrl(tab.url || '');
+        const makeTotp = async () => {
+          if (!twoFactorCode) return '';
+          try { return await totp(twoFactorCode); } catch (e) { throw Error(e.message || '2FA 密钥无效'); }
+        };
+        const injectStep = async fields => {
           let execTimer = null;
           const [r] = await Promise.race([
             api.tabs.executeScript(tabId, {
               ...(opts.inspectWhileLoading ? { runAt: 'document_start' } : {}),
-              code: `(${pageStepInTab.toString()})(${JSON.stringify({ email, password, totpCode, skipAct, pwdCooldownShort, totpSecret: !!twoFactorCode, scTried, iapTried, pwdSubmitted: pwdTries > 0 && !pwdRetry, totpSubmitted: totpTries > 0 && !totpRetry, sameUrlCount })})`
+              // 未下发的字段一律空串：脚本源码里不存在本阶段不需要的凭据，页面跳转竞态也拿不到。
+              code: `(${pageStepInTab.toString()})(${JSON.stringify({ email: '', password: '', totpCode: '', ...fields, skipAct, pwdCooldownShort, totpSecret: !!twoFactorCode, scTried, iapTried, pwdSubmitted: pwdTries > 0 && !pwdRetry, totpSubmitted: totpTries > 0 && !totpRetry, sameUrlCount })})`
             }),
             new Promise((_, rej) => { execTimer = setTimeout(() => rej(Error('executeScript timeout (15s)')), 15000); })
           ]).finally(() => { if (execTimer) clearTimeout(execTimer); });
-          res = r;
+          return r;
+        };
+
+        let res = null;
+        try {
+          if (!stageInfo.trusted) {
+            // 非白名单域名：只注入探活/状态脚本，不拼任何凭据、不下发 pageStep 源码，等它跳回可信域名。
+            let execTimer = null;
+            const [r] = await Promise.race([
+              api.tabs.executeScript(tabId, {
+                ...(opts.inspectWhileLoading ? { runAt: 'document_start' } : {}),
+                code: `(() => ({ waiting: true, step: '等待可信登录页面' }))()`
+              }),
+              new Promise((_, rej) => { execTimer = setTimeout(() => rej(Error('executeScript timeout (15s)')), 15000); })
+            ]).finally(() => { if (execTimer) clearTimeout(execTimer); });
+            res = r;
+          } else {
+            const fields = {};
+            if (stageInfo.stage === 'email') fields.email = email;
+            else if (stageInfo.stage === 'password') fields.password = password;
+            else if (stageInfo.stage === 'totp') fields.totpCode = await makeTotp();
+            res = await injectStep(fields);
+            // DOM 阶段与 URL 不一致时（如隐藏标签冻结的幻灯片里已有 2FA 框、URL 还没更新），
+            // pageStep 会以「没有邮箱/密码/2FA 密钥」哨兵返回；此时只补发它缺的那一个字段再注入一次，
+            // 既不破坏原有兼容行为，也不用为此每轮全量下发三件套。
+            const need = res && !fields.email && email && res.manual && res.manual.includes('没有保存邮箱') ? 'email'
+              : res && !fields.password && password && res.manual && res.manual.includes('没有保存密码') ? 'password'
+              : res && !fields.totpCode && twoFactorCode && res.unusable && res.unusable.includes('没有 2FA 密钥') ? 'totp'
+              : null;
+            if (need === 'email') res = await injectStep({ email });
+            else if (need === 'password') res = await injectStep({ password });
+            else if (need === 'totp') res = await injectStep({ totpCode: await makeTotp() });
+          }
+          // 安全（C15）：页面返回的 step/grab/manual/unusable 可能含邮箱或页面文本，进状态/日志前先脱敏，
+          // 且绝不让密码/2FA 密钥正文出现在任何日志或提示里。
+          if (res) {
+            for (const k of ['step', 'grab', 'manual', 'unusable']) {
+              if (typeof res[k] === 'string') res[k] = maskLoginText(res[k], [password, twoFactorCode]);
+            }
+          }
         } catch (e) {
           const msg = String(e && e.message || e);
           // Page was navigating / reloading / transiently frozen while we looked at it: not a login failure, just look again.
@@ -896,7 +979,7 @@
           if (curUrl.includes('challenge/pwd')) {
             // Record what the page really shows, so the reason can be read in the log.
             const [snap] = await api.tabs.executeScript(tabId, { code: `(() => { const i = document.querySelector('input[type=password]'); return (i ? '密码框:' + (i.value ? '有字' : '空') + (i.getAttribute('aria-invalid') === 'true' ? '/标红' : '') : '没有密码框') + ' | ' + (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 160); })()` }).catch(() => ['']);
-            return { ok: false, manual: '密码页长时间没有反应（提交 ' + pwdTries + ' 次；' + (snap || '') + '）' };
+            return { ok: false, manual: '密码页长时间没有反应（提交 ' + pwdTries + ' 次；' + maskLoginText(snap || '', [password, twoFactorCode]) + '）' };
           }
           if (curUrl.includes('challenge/dp')) return { ok: false, unusable: '不能用（Google 要求在手机上确认登录）' };
           if (curUrl.includes('challenge/sk')) return { ok: false, unusable: '不能用（Google 要求安全密钥）' };
@@ -948,10 +1031,11 @@
       if (cont) {
         try {
           const cu = new URL(cont);
-          keep.push('continue=' + (cu.origin + cu.pathname).slice(0, 60));
+          keep.push('continue=' + maskLoginText(cu.origin + cu.pathname).slice(0, 60));
         } catch (_) {}
       }
-      return u.host + u.pathname + (keep.length ? '?' + keep.join('&') : '');
+      // 安全（C15）：日志里的 URL 路径遮掉长随机串段，只留可读路径便于排障。
+      return maskLoginText(u.host + u.pathname) + (keep.length ? '?' + keep.join('&') : '');
     } catch (_) {
       return String(rawUrl || '').split('?')[0].slice(0, 100);
     }
@@ -1063,7 +1147,8 @@
           } catch (_) {}
         }
         const reason = googleUnusableReason(tabUrl, info?.body || '');
-        const detail = 'url=' + safeUrl + (info?.email ? ' | email=' + info.email : '') + (info?.snippet ? ' | 特征=' + info.snippet : '');
+        // 安全（C15）：抓包日志不记完整邮箱/页面原文，先脱敏。
+        const detail = 'url=' + safeUrl + (info?.email ? ' | email=' + maskEmailText(info.email) : '') + (info?.snippet ? ' | 特征=' + maskLoginText(info.snippet) : '');
         await reportUnusable(tab.cookieStoreId, reason, detail);
         return;
       }
@@ -1097,7 +1182,7 @@
           });
           if (hit) {
             const reason = hit.disabled ? '不能用（Google 账号已被停用）' : '不能用（Google 要求手机扫码或手机号验证）';
-            const detail = 'url=' + safeUrl + (hit.email ? ' | email=' + hit.email : '') + (hit.snippet ? ' | 特征=' + hit.snippet : '');
+            const detail = 'url=' + safeUrl + (hit.email ? ' | email=' + maskEmailText(hit.email) : '') + (hit.snippet ? ' | 特征=' + maskLoginText(hit.snippet) : '');
             await reportUnusable(tab.cookieStoreId, reason, detail);
           }
         } catch (_) {}
@@ -1171,5 +1256,5 @@
     if (t2 && typeof t2.unref === 'function') t2.unref();
   }
 
-  root.BAMFlowLogin = { totp, parseAccountLines, extractSecret, runFlowLogin, installGoogleInterstitialSkipper };
+  root.BAMFlowLogin = { totp, parseAccountLines, extractSecret, runFlowLogin, installGoogleInterstitialSkipper, loginStageForUrl, maskLoginText };
 })(typeof globalThis === 'object' ? globalThis : this);

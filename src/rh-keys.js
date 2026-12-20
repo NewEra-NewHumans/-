@@ -18,11 +18,10 @@
     // Prioritize fresh Cookie Rh-Accesstoken over potentially stale localStorage after cross-tab Google OAuth re-login
     const ckTok = readCookie('Rh-Accesstoken');
     let tok = ckTok || localStorage.getItem('Rh-Accesstoken') || '';
-    if (ckTok && localStorage.getItem('Rh-Accesstoken') !== ckTok) { try { localStorage.setItem('Rh-Accesstoken', ckTok); } catch (_) {} }
-    for (const k of ['Rh-Comfy-Auth', 'Rh-Identify']) {
-      const cv = readCookie(k);
-      if (cv && !localStorage.getItem(k)) { try { localStorage.setItem(k, cv); } catch (_) {} }
-    }
+    // 安全（C16）：令牌只读不写。站点登录时自己会把 Rh-Accesstoken 放进 Cookie（localStorage 里那份也是站点自己维护的），
+    // 我们再把 Cookie 里的令牌复制进 localStorage，只是多一份可被页面任意脚本读取的明文暴露，并不帮站点维持登录——
+    // 本流程的接口请求都用内存里的 tok 发 Bearer 头，不依赖站点界面去读 localStorage。故移除全部令牌 setItem 复制，只读取；
+    // Rh-Comfy-Auth / Rh-Identify 同理不再复制（本文件其实并不使用它们，之前纯属往页面存储里多放一份凭证）。
     const promptLoginDom = () => {
       if (opts.onlyPoints) return { error: 'RunningHub 未登录或登录已过期，请重新登录该账号' };
       if (opts.skip) return { waiting: true, step: '等待 RunningHub 页面…' };
@@ -63,7 +62,9 @@
           const r = await F('/uc/token/refresh', { method: 'POST', headers: makeHeaders(ref), body: '{}', credentials: 'include' });
           const j = await r.json().catch(() => null);
           const nt = j && Number(j.code) === 0 && (j.data?.access_token || j.data?.accessToken || (typeof j.data === 'string' ? j.data : ''));
-          if (nt) { try { localStorage.setItem('Rh-Accesstoken', nt); } catch (_) {} return nt; }
+          // 安全（C16）：刷新出的新令牌只放内存用完即弃，不写 localStorage（理由同上）；
+          // 若 localStorage 里还残留已被替代的旧令牌，顺手清掉，免得站点界面误用过期令牌。
+          if (nt) { try { if (localStorage.getItem('Rh-Accesstoken') && localStorage.getItem('Rh-Accesstoken') !== nt) localStorage.removeItem('Rh-Accesstoken'); } catch (_) {} return nt; }
         } catch (_) {}
         return '';
       };
@@ -74,7 +75,7 @@
           document.cookie = 'Rh-Accesstoken=; Max-Age=0; path=/';
         } catch (_) {}
       };
-      if (!localStorage.getItem('Rh-Accesstoken') && tok) { try { localStorage.setItem('Rh-Accesstoken', tok); } catch (_) {} }
+      // 安全（C16）：此处原会把 tok 补写进 localStorage，已移除（理由同上）；tok 只在内存里用于本次请求。
       let uid = localStorage.getItem('userId') || '';
       if (!uid) {
         try {
@@ -173,11 +174,25 @@
 
     // What the RunningHub page shows when it gets stuck (for the log).
     const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isSealed: () => false, onRekey() {}, isLocked: () => false }; // tests run without the vault
+    // 安全（C16）：邀请码加密存 storage（与 Gemini Key 同走 BAMVault 的 V.enc，落盘为 enc1: 密文），不再明文保存；
+    // data.inviteCode 在内存与落盘都保持密文形态，用时才 V.dec 解出。V.dec 对旧版明文原样返回，天然兼容旧数据。
+    const sealInviteLegacy = async () => {
+      const old = data.inviteCode;
+      if (!old || typeof old !== 'string' || V.isSealed(old)) return;
+      // 旧明文迁移：读到就转加密存；锁定状态下 V.enc 会抛错，此时保留明文、等解锁后下次 dispatch 再迁移，不阻断业务。
+      // 赋值前核对未被并发的 setInvite 改过，避免旧码覆盖新码；密文与明文相同（无 vault 的测试桩）时不重复落盘。
+      try { const sealed = await V.enc(old); if (sealed && sealed !== old && data.inviteCode === old) { data.inviteCode = sealed; await save(); } } catch (_) {}
+    };
+    // 锁定/解不开时返回空，绝不把密文当邀请码交给界面或备份
+    const invitePlain = async () => { try { return await V.dec(data.inviteCode || ''); } catch (_) { return ''; } };
+    // 主密码开启 / 更换时跟着重新加密（与 gemini-keys 一致），否则换钥后邀请码解不开
+    V.onRekey(async t => { await loaded; if (data.inviteCode) data.inviteCode = await t(data.inviteCode); await save(); });
     // 以前版本存下的 RunningHub API Key 一律清除（不再使用）
     loaded.then(async () => {
       let n = 0;
       for (const r of Object.values(data.accounts)) if ('apiKey' in r || 'mask' in r) { delete r.apiKey; delete r.mask; n++; }
       if (n) await save();
+      await sealInviteLegacy(); // 启动即迁移旧明文邀请码（锁定则等解锁后 dispatch 时再迁）
     }).catch(() => {});
     const rhSnapshot = async tabId => {
       const [s] = await api.tabs.executeScript(tabId, { code: `(() => { const v = e => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
@@ -266,6 +281,7 @@
     }
     async function dispatch(msg) {
       await loaded;
+      await sealInviteLegacy(); // 锁定期间没迁成的旧明文邀请码，解锁后第一次操作时补迁（已加密时为无操作）
       switch (msg.op) {
         case 'state': {
           await loaded;
@@ -277,7 +293,7 @@
           const selSet = new Set(selectedAccounts);
           for (const [id, r] of Object.entries(data.accounts)) view[id] = { ...r, selected: hasSelected ? selSet.has(id) : r.selected !== false, concurrency: normRhConcurrency(r.concurrency) };
           for (const id of selectedAccounts) { if (!view[id]) view[id] = { selected: true, concurrency: 1 }; }
-          return { accounts: view, selectedAccounts, hasSelected, running: [...running], waiting: [...queue], inviteCode: data.inviteCode || '' };
+          return { accounts: view, selectedAccounts, hasSelected, running: [...running], waiting: [...queue], inviteCode: await invitePlain() }; // 落盘是密文，对外（界面/备份）仍返回明文，与旧行为一致
         }
         case 'enableAccount':
         case 'selectAccount': {
@@ -385,7 +401,9 @@
           const kp = root.__bamKeePassVaultInstance;
           const locked = (kp && kp.isConfigured?.()) ? !kp.isUnlocked?.() : V.isLocked();
           if (locked) throw Error('已锁定：请先在控制台输入主密码解锁密码库');
-          if (msg.inviteCode !== undefined) data.inviteCode = String(msg.inviteCode || '').trim().slice(0, 40);
+          // 安全（C16）：传入的邀请码加密后才存；上面已做锁定检查，V.enc 抛错（vault 锁定）时宁可报错也不落明文。
+          // 非空判断（下一行及下方）对密文同样成立：空码加密结果仍为空串。
+          if (msg.inviteCode !== undefined) data.inviteCode = await V.enc(String(msg.inviteCode || '').trim().slice(0, 40));
           if (msg.op === 'invite' && !data.inviteCode) throw Error('请先填写邀请码');
           stopped = false;
           for (const id of msg.ids || []) if (!running.has(id) && !queue.includes(id) && rec(id).status !== 'bad') {
@@ -404,7 +422,7 @@
           }
           await save(); notify(); pump(); return true;
         }
-        case 'setInvite': { data.inviteCode = String(msg.inviteCode || '').trim().slice(0, 40); for (const r of Object.values(data.accounts)) if (r.invite && r.invite.state !== 'bound') delete r.invite; await save(); notify(); return true; }
+        case 'setInvite': { data.inviteCode = await V.enc(String(msg.inviteCode || '').trim().slice(0, 40)); /* 安全（C16）：加密存，锁定抛错不落明文（备份恢复前已查锁定） */ for (const r of Object.values(data.accounts)) if (r.invite && r.invite.state !== 'bound') delete r.invite; await save(); notify(); return true; }
         case 'stop': {
           stopped = true;
           for (const id of queue.splice(0)) Object.assign(rec(id), { status: (data.accounts[id].loggedIn || data.accounts[id].points != null) ? 'ok' : '', note: '' });

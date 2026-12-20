@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "火狐多账户管理",
-  "version": "1.6.9.3",
+  "version": "1.6.9.4",
   "description": "轻量 Firefox 多账号容器与网页管理，支持分组、多选、批量打开和按账号显示顶部标签。",
   "browser_specific_settings": {
     "gecko": {
