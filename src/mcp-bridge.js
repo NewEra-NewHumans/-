@@ -1,0 +1,1837 @@
+/* 网络 AI 云端直连桥接模块（内置一键/零配置长轮询 + 自动生成专属密钥，打开软件立即可用） */
+(function (root) {
+  'use strict';
+
+  const KV_MUSE_CFG = 'museBridgeConfig';
+  const DEFAULT_GATEWAY_URL = '';
+  const DEFAULT_UPDATE_FEED_URL = 'https://huohu-mcp-3fd784.fb-muse-dad32d.workers.dev/release/latest';
+  const CF_CLIENT_ID = '54d11594-84e4-41aa-b438-e81b8fa78ee7';
+  const CF_OAUTH_SCOPES = 'account:read user:read workers:write workers_scripts:write workers_kv:write workers_routes:write workers_tail:read d1:write pages:write offline_access';
+
+  function normalizeWorkerBase(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^http:\/\//i.test(s)) {
+      if (!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(s)) {
+        throw Error('安全限制：远程云端网关必须使用 HTTPS 加密连接');
+      }
+    } else if (!/^https:\/\//i.test(s)) {
+      s = 'https://' + s;
+    }
+    s = s.replace(/\/+$/, '');
+    s = s.replace(/\/(mcp|openapi\.json|bridge(?:\/.*)?)$/i, '');
+    return s;
+  }
+
+  function safeWorkerBase(raw) {
+    try { return normalizeWorkerBase(raw); } catch (_) { return ''; }
+  }
+
+  function isSafeUpdateDownloadUrl(rawUrl) {
+    const u = String(rawUrl || '').trim();
+    return /^https:\/\//i.test(u) || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(u);
+  }
+
+  function isSameOriginUrl(urlA, urlB) {
+    try {
+      const a = new URL(String(urlA || '').trim());
+      const b = new URL(String(urlB || '').trim());
+      return a.origin === b.origin;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function generateDeviceApiKey() {
+    const bytes = new Uint8Array(24);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return 'fbk_' + hex;
+  }
+
+  function maskApiKey(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.length <= 14) return s.slice(0, 4) + '••••';
+    return s.slice(0, 8) + '••••' + s.slice(-4);
+  }
+
+  function defaultConfig() {
+    return {
+      enabled: true,
+      workerUrl: DEFAULT_GATEWAY_URL,
+      bridgeSecret: '',
+      museToken: '',
+      defaultDeliveryMode: 'cloud', // 'cloud' | 'both' | 'local'
+      storeInMuseServer: true,
+      autoUpdate: true,
+      updateFeedUrl: DEFAULT_UPDATE_FEED_URL
+    };
+  }
+
+  function createMuseBridge(api, deps = {}) {
+    const DB = deps.db || root.BAMFlowDB;
+    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isLocked: () => false };
+    const log = (lvl, msg) => {
+      try { deps.log?.(lvl, '网络AI连接 | ' + msg); } catch (_) {}
+    };
+    const notify = () => {
+      try { api.runtime?.sendMessage?.({ event: 'bam.flow.changed' })?.catch?.(() => {}); } catch (_) {}
+      try { api.runtime?.sendMessage?.({ event: 'bam.muse.changed' })?.catch?.(() => {}); } catch (_) {}
+    };
+
+    let cfg = defaultConfig();
+    let stopped = false;
+    let loopRunning = false;
+    let cachedKeyMask = '';
+    let provisionPromise = null;
+    let hostInstanceMode = 'main';
+    let hostPackagedXpiSha256 = '';
+    let hostBootFetched = false;
+    let startupUpdateTimer = null;
+    let periodicUpdateTimer = null;
+    let applyInFlight = null;
+    let unlockedSecrets = { bridgeSecret: '', museToken: '' };
+    let vaultHooks = { isConfigured: () => false, isUnlocked: () => false, onMutate: null };
+    let runtimeState = {
+      connected: false,
+      lastConnectedAt: 0,
+      lastDeployedAt: 0,
+      lastError: '',
+      deploying: false,
+      deployStatus: '',
+      r2Available: false,
+      handledCount: 0
+    };
+    let activeAbort = null;
+    let wakePollSleep = null;
+    let wakeIdleApplySleep = null;
+
+    function interruptibleSleep(ms, setWake) {
+      return new Promise(resolve => {
+        const done = () => {
+          clearTimeout(tid);
+          setWake(null);
+          resolve();
+        };
+        const tid = setTimeout(done, ms);
+        if (tid && typeof tid.unref === 'function') tid.unref();
+        setWake(done);
+      });
+    }
+
+    function setDeployStage(status) {
+      runtimeState.deploying = true;
+      runtimeState.deployStatus = String(status || '');
+      runtimeState.lastError = '';
+      notify();
+    }
+
+    if (typeof V.onRekey === 'function') {
+      V.onRekey(async t => {
+        if (!cfg.bridgeSecret && !cfg.museToken) return;
+        if (cfg.bridgeSecret) cfg.bridgeSecret = await t(cfg.bridgeSecret);
+        if (cfg.museToken) cfg.museToken = await t(cfg.museToken);
+        await DB.set(KV_MUSE_CFG, cfg);
+      });
+    }
+
+    const loaded = (async () => {
+      try {
+        const saved = await DB.get(KV_MUSE_CFG);
+        if (saved && typeof saved === 'object') {
+          cfg = { ...defaultConfig(), ...saved };
+        }
+      } catch (e) {
+        log('warn', '读取网络 AI 配置失败：' + (e.message || e));
+      }
+    })();
+
+    function hasAnySecret() {
+      return !!(cfg.bridgeSecret || cfg.inVault || unlockedSecrets.bridgeSecret || cfg.museToken || unlockedSecrets.museToken);
+    }
+
+    function isConfigured() {
+      return !!(cfg.workerUrl && hasAnySecret());
+    }
+
+    async function getSecrets() {
+      if (unlockedSecrets.bridgeSecret || unlockedSecrets.museToken) {
+        return {
+          bridgeSecret: unlockedSecrets.bridgeSecret || unlockedSecrets.museToken,
+          museToken: unlockedSecrets.museToken || unlockedSecrets.bridgeSecret
+        };
+      }
+      if (cfg.inVault || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked()) || V.isLocked()) {
+        throw Error('主密码未解锁，无法读取 API 密钥');
+      }
+      const bridgeSecret = cfg.bridgeSecret ? await V.dec(cfg.bridgeSecret) : '';
+      const museToken = cfg.museToken ? await V.dec(cfg.museToken) : '';
+      return { bridgeSecret, museToken };
+    }
+
+    async function refreshKeyMask() {
+      if (unlockedSecrets.museToken || unlockedSecrets.bridgeSecret) {
+        cachedKeyMask = maskApiKey(unlockedSecrets.museToken || unlockedSecrets.bridgeSecret);
+        return cachedKeyMask;
+      }
+      if (cfg.keyPreview && !cachedKeyMask) cachedKeyMask = cfg.keyPreview;
+      if (V.isLocked() || cfg.inVault || !isConfigured()) return cachedKeyMask;
+      try {
+        const { bridgeSecret, museToken } = await getSecrets();
+        cachedKeyMask = maskApiKey(museToken || bridgeSecret);
+      } catch (_) {}
+      return cachedKeyMask;
+    }
+
+    function publicState() {
+      const base = safeWorkerBase(cfg.workerUrl);
+      return {
+        enabled: !!cfg.enabled,
+        configured: isConfigured(),
+        connected: !!runtimeState.connected,
+        lastConnectedAt: runtimeState.lastConnectedAt,
+        lastDeployedAt: runtimeState.lastDeployedAt || 0,
+        lastError: runtimeState.lastError,
+        deploying: !!runtimeState.deploying,
+        deployStatus: runtimeState.deployStatus || '',
+        r2Available: !!runtimeState.r2Available,
+        handledCount: runtimeState.handledCount,
+        workerUrl: base,
+        defaultGatewayUrl: '',
+        isDefaultGateway: false,
+        mcpUrl: base ? `${base}/mcp` : '',
+        openApiUrl: base ? `${base}/openapi.json` : '',
+        apiKeyPreview: cachedKeyMask || cfg.keyPreview || '',
+        hasBridgeSecret: !!(cfg.bridgeSecret || cfg.inVault || unlockedSecrets.bridgeSecret),
+        hasMuseToken: !!(cfg.museToken || cfg.inVault || unlockedSecrets.museToken),
+        defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
+        storeInMuseServer: cfg.storeInMuseServer !== false,
+        autoUpdate: cfg.autoUpdate !== false,
+        updateFeedUrl: cfg.updateFeedUrl || DEFAULT_UPDATE_FEED_URL,
+        instanceMode: hostInstanceMode,
+        softwareUpdate: runtimeState.softwareUpdate || null
+      };
+    }
+
+    async function saveConfig(patch = {}) {
+      await loaded;
+      await V.ready;
+      const next = { ...cfg };
+      if (patch.enabled !== undefined) next.enabled = !!patch.enabled;
+      if (patch.workerUrl !== undefined) {
+        next.workerUrl = normalizeWorkerBase(patch.workerUrl);
+      }
+      if (patch.defaultDeliveryMode && ['cloud', 'both', 'local'].includes(patch.defaultDeliveryMode)) {
+        next.defaultDeliveryMode = patch.defaultDeliveryMode;
+      }
+      if (patch.storeInMuseServer !== undefined) next.storeInMuseServer = !!patch.storeInMuseServer;
+      if (patch.autoUpdate !== undefined) next.autoUpdate = !!patch.autoUpdate;
+      if (patch.updateFeedUrl !== undefined) {
+        const rawFeed = String(patch.updateFeedUrl || '').trim();
+        if (!rawFeed) {
+          next.updateFeedUrl = DEFAULT_UPDATE_FEED_URL;
+        } else if (/^https:\/\//i.test(rawFeed) || /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(rawFeed)) {
+          next.updateFeedUrl = rawFeed;
+        } else {
+          throw Error('安全限制：自动更新源必须使用 HTTPS 加密地址');
+        }
+      }
+
+      const useVault = vaultHooks.isConfigured();
+      let touchedSecret = false;
+      let nextBridgePlain = unlockedSecrets.bridgeSecret;
+      let nextMusePlain = unlockedSecrets.museToken;
+
+      if (patch.apiKey !== undefined && patch.apiKey !== '***') {
+        if (useVault && !vaultHooks.isUnlocked()) throw Error('主密码未解锁，请先在控制台解锁密码库');
+        const cleanKey = String(patch.apiKey || '').trim();
+        nextBridgePlain = cleanKey;
+        nextMusePlain = cleanKey;
+        touchedSecret = true;
+        cachedKeyMask = maskApiKey(cleanKey);
+        if (useVault) {
+          next.inVault = !!cleanKey;
+          next.bridgeSecret = '';
+          next.museToken = '';
+          next.keyPreview = cachedKeyMask;
+        } else {
+          const sealed = cleanKey ? await V.enc(cleanKey) : '';
+          next.bridgeSecret = sealed;
+          next.museToken = sealed;
+        }
+      }
+      if (patch.bridgeSecret !== undefined && patch.bridgeSecret !== '***') {
+        if (useVault && !vaultHooks.isUnlocked()) throw Error('主密码未解锁，请先在控制台解锁密码库');
+        const cleanBr = String(patch.bridgeSecret || '').trim();
+        nextBridgePlain = cleanBr;
+        touchedSecret = true;
+        if (!patch.museToken && cleanBr && !nextMusePlain) cachedKeyMask = maskApiKey(cleanBr);
+        if (useVault) {
+          next.inVault = !!(cleanBr || nextMusePlain);
+          next.bridgeSecret = '';
+          next.keyPreview = cachedKeyMask;
+        } else {
+          next.bridgeSecret = cleanBr ? await V.enc(cleanBr) : '';
+        }
+      }
+      if (patch.museToken !== undefined && patch.museToken !== '***') {
+        if (useVault && !vaultHooks.isUnlocked()) throw Error('主密码未解锁，请先在控制台解锁密码库');
+        const cleanTok = String(patch.museToken || '').trim();
+        nextMusePlain = cleanTok;
+        touchedSecret = true;
+        if (cleanTok) cachedKeyMask = maskApiKey(cleanTok);
+        if (useVault) {
+          next.inVault = !!(cleanTok || nextBridgePlain);
+          next.museToken = '';
+          next.keyPreview = cachedKeyMask;
+        } else {
+          next.museToken = cleanTok ? await V.enc(cleanTok) : '';
+        }
+      }
+      if (touchedSecret) {
+        unlockedSecrets = { bridgeSecret: nextBridgePlain || '', museToken: nextMusePlain || '' };
+      }
+      if (next.workerUrl && (next.bridgeSecret || next.inVault || unlockedSecrets.bridgeSecret) && patch.enabled === undefined) {
+        next.enabled = true;
+      }
+
+      const workerUrlChanged = next.workerUrl !== cfg.workerUrl;
+      if (workerUrlChanged || touchedSecret) {
+        runtimeState.connected = false;
+        runtimeState.lastConnectedAt = 0;
+      }
+      cfg = next;
+      runtimeState.lastError = '';
+      if (!cfg.enabled) runtimeState.connected = false;
+      await DB.set(KV_MUSE_CFG, cfg);
+      if (useVault && vaultHooks.isUnlocked() && (touchedSecret || (workerUrlChanged && cfg.inVault))) {
+        const curSec = await getSecrets().catch(() => ({ bridgeSecret: '', museToken: '' }));
+        if (curSec.bridgeSecret || curSec.museToken) {
+          await vaultHooks.onMutate?.({ workerUrl: cfg.workerUrl || '', ...curSec });
+        }
+      }
+      await refreshKeyMask();
+      if (activeAbort) {
+        try { activeAbort.abort(); } catch (_) {}
+      }
+      if (wakePollSleep) wakePollSleep();
+      notify();
+      if (cfg.enabled && isConfigured() && !stopped) {
+        void pollLoop();
+      }
+      return publicState();
+    }
+
+    async function ensureHostBootstrap({ refreshSha = false } = {}) {
+      if (hostBootFetched && !refreshSha) return null;
+      try {
+        const orig = String(api.runtime?.getURL?.('') || '').replace(/\/+$/, '');
+        const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+        if (!orig) return null;
+        const r = await fetch(`${aiBase}/internal/bootstrap?ext=${encodeURIComponent(orig)}`, {
+          headers: { 'X-BAM-Ext': '1' },
+          signal: AbortSignal.timeout(2500)
+        });
+        const boot = r.ok ? await r.json().catch(() => null) : null;
+        if (boot) {
+          hostBootFetched = true;
+          if (boot.instanceMode) hostInstanceMode = String(boot.instanceMode);
+          if (boot.bridgeSecret) cachedBridgeHostSecret = boot.bridgeSecret;
+          if (typeof boot.packagedXpiSha256 === 'string') {
+            hostPackagedXpiSha256 = boot.packagedXpiSha256.trim().toLowerCase();
+          }
+        }
+        return boot;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function ensureProvisioned() {
+      if (provisionPromise) return provisionPromise;
+      provisionPromise = (async () => {
+        await loaded;
+        await V.ready;
+        const boot = await ensureHostBootstrap();
+        if (V.isLocked() || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked())) {
+          provisionPromise = null;
+          return false;
+        }
+        try {
+          if (!cfg.workerUrl && !hasAnySecret()) {
+            const mb = boot?.museBootstrap;
+            const candSecret = String(mb?.bridgeSecret || '').trim();
+            if (mb && mb.workerUrl && /^fbk_[0-9a-f]{32,128}$/i.test(candSecret)) {
+              const tok = String(mb.museToken || candSecret).trim();
+              await saveConfig({
+                enabled: cfg.enabled !== false,
+                workerUrl: mb.workerUrl,
+                bridgeSecret: candSecret,
+                museToken: tok,
+                defaultDeliveryMode: mb.defaultDeliveryMode || cfg.defaultDeliveryMode || 'cloud',
+                storeInMuseServer: true
+              });
+              log('info', '已无缝继承本机云端连接配置（免重绑立即可用）');
+              return true;
+            }
+          }
+        } catch (_) {}
+        if (hasAnySecret()) {
+          await refreshKeyMask();
+          return true;
+        }
+
+        // No hardcoded shared public gateway: wait until user deploys their own Cloudflare private Worker
+        const freshKey = generateDeviceApiKey();
+        await saveConfig({
+          enabled: cfg.enabled !== false,
+          workerUrl: normalizeWorkerBase(cfg.workerUrl),
+          bridgeSecret: freshKey,
+          museToken: freshKey,
+          defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
+          storeInMuseServer: true
+        });
+        log('info', '已预生成专属密钥，部署个人 Cloudflare 私人云网关后即可使用');
+        return true;
+      })().finally(() => {
+        provisionPromise = null;
+      });
+      return provisionPromise;
+    }
+
+    async function getCredentials() {
+      await loaded;
+      if (!hasAnySecret() && !V.isLocked() && (!vaultHooks.isConfigured() || vaultHooks.isUnlocked())) {
+        await ensureProvisioned();
+      }
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) throw Error('尚未部署私人云网关，请先点击「一键部署私人云」');
+      const { bridgeSecret, museToken } = await getSecrets();
+      const apiKey = museToken || bridgeSecret;
+      if (!apiKey) throw Error('API 密钥尚未生成，请稍候重试');
+      cachedKeyMask = maskApiKey(apiKey);
+      return {
+        mcpUrl: `${base}/mcp`,
+        singleUrl: `${base}/u/${encodeURIComponent(apiKey)}/mcp`,
+        openApiUrl: `${base}/openapi.json`,
+        apiKey,
+        workerUrl: base,
+        isDefaultGateway: false
+      };
+    }
+
+    async function getConnectorPrompt() {
+      const creds = await getCredentials();
+      const promptText = [
+        `连接我的火狐多账户管理（远程 MCP）：`,
+        `名称：火狐多账户管理`,
+        `协议：Streamable HTTP`,
+        `URL：${creds.mcpUrl}`,
+        `Bearer 密钥：${creds.apiKey}`,
+        ``,
+        `【AI 调度说明】提交 Colab / RunningHub 的 H3 任务（multi 多参考 / mv 数字人）时，H3 生成词优化（opt: true）默认已自动开启，无需询问是否开启优化，除非我明确要求原样锁定提示词不优化才传 opt: false。`
+      ].join('\n');
+      return {
+        mcpUrl: creds.mcpUrl,
+        openApiUrl: creds.openApiUrl,
+        museToken: creds.apiKey,
+        apiKey: creds.apiKey,
+        promptText
+      };
+    }
+
+    async function resetKey(workerUrl) {
+      await loaded;
+      const freshKey = generateDeviceApiKey();
+      const targetUrl = workerUrl !== undefined
+        ? normalizeWorkerBase(workerUrl)
+        : normalizeWorkerBase(cfg.workerUrl);
+      const state = await saveConfig({
+        enabled: true,
+        workerUrl: targetUrl,
+        bridgeSecret: freshKey,
+        museToken: freshKey
+      });
+      return { state, apiKey: freshKey, mcpUrl: state.mcpUrl };
+    }
+
+    let lastNetFlushAt = 0;
+    let kernelNetManaged = false;
+    let lastProbeAt = 0;
+    let lastProbeHint = '';
+
+    // Flush Firefox's internal DNS cache (including negative NXDOMAIN cache) and dead pooled proxy/TLS sockets
+    // via our local loopback kernel helper so newly deployed *.workers.dev domains and proxy node switches
+    // take effect immediately without quitting/reopening Firefox.
+    async function flushBrowserNetCache({ force = false } = {}) {
+      const now = Date.now();
+      if (!force && (now - lastNetFlushAt < 90000 || (typeof deps.hasActiveTasks === 'function' && deps.hasActiveTasks()))) return kernelNetManaged;
+      lastNetFlushAt = now;
+      const orig = String(api.runtime?.getURL?.('') || '').replace(/\/+$/, '');
+      if (!orig) return kernelNetManaged;
+      const helperBase = root.BAM_HELPER_ORIGIN || 'http://127.0.0.1:19773';
+      const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+      try {
+        const r = await fetch(`${helperBase}/netflush?ext=${encodeURIComponent(orig)}`, {
+          method: 'POST',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(1500)
+        });
+        if (r.ok) {
+          kernelNetManaged = true;
+          return true;
+        }
+      } catch (_) {}
+      try {
+        const hdrs = await getInternalHeaders(orig);
+        const r2 = await fetch(`${aiBase}/internal/net-flush?ext=${encodeURIComponent(orig)}`, {
+          method: 'POST',
+          headers: hdrs,
+          cache: 'no-store',
+          signal: AbortSignal.timeout(1500)
+        });
+        if (r2.ok) {
+          kernelNetManaged = true;
+          return true;
+        }
+      } catch (_) {}
+      return kernelNetManaged;
+    }
+
+    async function diagnoseWorkerNetworkError(rawMsg, flushed) {
+      const msg = String(rawMsg || '');
+      if (/API 密钥校验失败|HTTP 401|401\b/i.test(msg)) {
+        return 'API 密钥与云端不匹配，请重新部署或核对密钥。';
+      }
+      if (!/NetworkError|Failed to fetch|Load failed|fetch/i.test(msg)) {
+        return msg.slice(0, 160);
+      }
+      const inFirst20s = runtimeState.lastDeployedAt && (Date.now() - runtimeState.lastDeployedAt < 20000);
+      if (inFirst20s) {
+        return '新域名部署中，正在等待边缘节点就绪…';
+      }
+      const now = Date.now();
+      if (lastProbeHint && now - lastProbeAt < 15000) {
+        return lastProbeHint;
+      }
+      lastProbeAt = now;
+      try {
+        const host = (() => {
+          try { return new URL(normalizeWorkerBase(cfg.workerUrl)).hostname; } catch (_) { return ''; }
+        })();
+        if (host && /\.workers\.dev$/i.test(host)) {
+          const dohUrls = [
+            `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
+            `https://dns.alidns.com/resolve?name=${encodeURIComponent(host)}&type=A`
+          ];
+          for (const dUrl of dohUrls) {
+            try {
+              const dr = await fetch(dUrl, {
+                method: 'GET',
+                headers: { Accept: 'application/dns-json' },
+                cache: 'no-store',
+                credentials: 'omit',
+                signal: AbortSignal.timeout(2500)
+              });
+              if (dr.ok) {
+                const dj = await dr.json().catch(() => null);
+                if (dj && dj.Status === 3) {
+                  lastProbeHint = '私人云网关域名（*.workers.dev）在 Cloudflare 上不存在或尚未启用（NXDOMAIN），请点击「一键部署私人云」重新部署。';
+                  return lastProbeHint;
+                }
+                const inCertWindow = runtimeState.lastDeployedAt && (Date.now() - runtimeState.lastDeployedAt < 180000);
+                if (inCertWindow && dj && dj.Status === 0 && Array.isArray(dj.Answer) && dj.Answer.length > 0) {
+                  lastProbeHint = '新域名 HTTPS 证书正在 Cloudflare 边缘节点签发同步中（通常需 1～3 分钟），软件正在自动后台重连…';
+                  return lastProbeHint;
+                }
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+        const probe = await fetch('https://api.cloudflare.com/client/v4/ips', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'omit',
+          signal: AbortSignal.timeout(3500)
+        });
+        if (probe.ok) {
+          lastProbeHint = flushed
+            ? '无法连接私人云网关（*.workers.dev 被当前代理节点拦截或本机/路由器缓存了旧 DNS）。软件已自动开启安全 DNS（Cloudflare）并关闭 HTTP/3；请切换代理节点（或开启 TUN/全局模式）后点击「重新检测」，也可点「浏览器自检」查看详情。'
+            : '无法连接私人云网关（本机/路由器 DNS 未解析出 *.workers.dev 或网络拦截）。请在火狐「设置 → 隐私与安全 → 基于 HTTPS 的 DNS」开启安全 DNS（Cloudflare），或切换代理节点后点击「重新检测」。';
+          return lastProbeHint;
+        }
+      } catch (_) {}
+      lastProbeHint = '无法连接私人云网关（本机网络或代理未连通 Cloudflare）。请检查网络或切换代理节点后点击「重新检测」，也可点「浏览器自检」查看详情。';
+      return lastProbeHint;
+    }
+
+    async function testConnection({ quiet = false } = {}) {
+      await loaded;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) throw Error('尚未部署私人云网关，请先点击「一键部署私人云」');
+      const { bridgeSecret } = await getSecrets();
+      if (!bridgeSecret) throw Error('API 密钥尚未就绪');
+      const sendPing = () => fetch(`${base}/bridge/ping`, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          Authorization: `Bearer ${bridgeSecret}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.3' }),
+        signal: AbortSignal.timeout(12000)
+      });
+      let r;
+      try {
+        r = await sendPing();
+      } catch (firstErr) {
+        const flushed = await flushBrowserNetCache({ force: true });
+        await new Promise(res => setTimeout(res, 500));
+        try {
+          r = await sendPing();
+        } catch (secondErr) {
+          const friendly = await diagnoseWorkerNetworkError(secondErr?.message || secondErr || firstErr, flushed);
+          if (!quiet) {
+            runtimeState.connected = false;
+            runtimeState.lastError = friendly;
+            notify();
+          }
+          throw Error(friendly);
+        }
+      }
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        const rawErr = data.error || `云端网关返回 HTTP ${r.status}`;
+        const errText = (r.status === 401 || /API 密钥校验失败|401\b/i.test(rawErr))
+          ? 'API 密钥与云端不匹配，请重新部署或核对密钥。'
+          : rawErr;
+        if (!quiet) {
+          runtimeState.connected = false;
+          runtimeState.lastError = errText;
+          notify();
+        }
+        throw Error(errText);
+      }
+      runtimeState.connected = true;
+      runtimeState.lastConnectedAt = Date.now();
+      runtimeState.lastError = '';
+      lastProbeHint = '';
+      runtimeState.r2Available = !!data.r2Available;
+      notify();
+      return { ok: true, r2Available: !!data.r2Available, mcpUrl: `${base}/mcp` };
+    }
+
+    function compareVersions(a, b) {
+      const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+      const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+      const len = Math.max(pa.length, pb.length);
+      for (let i = 0; i < len; i++) {
+        const va = pa[i] || 0;
+        const vb = pb[i] || 0;
+        if (va !== vb) return va - vb;
+      }
+      return 0;
+    }
+
+    async function sha256HexFromBuf(buf) {
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function isIgnorableLegacyPrivateUpdateError(status, errMsg) {
+      if (status === 403 || status === 404 || status === 405 || status === 501) return true;
+      return /remote access to local system config|Not found|未知|legacyWorker/i.test(String(errMsg || ''));
+    }
+
+    async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
+      await loaded;
+      await ensureHostBootstrap({ refreshSha: true });
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+      const candidates = [];
+      let lastCheckErr = null;
+      const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
+      const feedUrl = String(cfg.updateFeedUrl || DEFAULT_UPDATE_FEED_URL).trim();
+      const sameOriginAsPrivate = (() => {
+        if (!base || !feedUrl) return false;
+        return isSameOriginUrl(base, feedUrl);
+      })();
+
+      if (base && !V.isLocked()) {
+        try {
+          const { museToken, bridgeSecret } = await getSecrets();
+          const bearer = museToken || bridgeSecret;
+          if (bearer) {
+            const r = await fetch(`${base}/api/v1/software-update`, {
+              method: 'GET',
+              cache: 'no-store',
+              headers: { Authorization: `Bearer ${bearer}` },
+              signal: AbortSignal.timeout(15000)
+            });
+            const data = await r.json().catch(() => ({}));
+            if (r.ok && data.ok) {
+              if (data.latest && data.latest.version) {
+                const defaultPrivDl = `${base}/api/v1/software-update/download`;
+                const rawPrivDl = String(data.latest.downloadUrl || '').trim();
+                // Strict same-origin lock: NEVER send Bearer Authorization to a cross-origin downloadUrl!
+                const safePrivDl = (rawPrivDl && isSafeUpdateDownloadUrl(rawPrivDl) && isSameOriginUrl(rawPrivDl, base))
+                  ? rawPrivDl
+                  : defaultPrivDl;
+                candidates.push({
+                  ...data.latest,
+                  source: 'private',
+                  downloadUrl: safePrivDl,
+                  authHeader: `Bearer ${bearer}`
+                });
+              }
+            } else if (!isIgnorableLegacyPrivateUpdateError(r.status, data?.error)) {
+              lastCheckErr = Error(data.error || `检查私人云更新失败 (HTTP ${r.status})`);
+            }
+          }
+        } catch (e) {
+          if (!feedUrl) lastCheckErr = e;
+        }
+      }
+
+      if (feedUrl && !(sameOriginAsPrivate && candidates.length > 0)) {
+        try {
+          const r2 = await fetch(feedUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            credentials: 'omit',
+            signal: AbortSignal.timeout(15000)
+          });
+          const data2 = await r2.json().catch(() => ({}));
+          if (r2.ok && data2.ok) {
+            lastCheckErr = null;
+            if (data2.latest && data2.latest.version) {
+              const fallbackDl = feedUrl.replace(/\/latest(?:\?.*)?$/i, '/download');
+              const rawPubDl = String(data2.latest.downloadUrl || '').trim();
+              const safePubDl = (rawPubDl && isSafeUpdateDownloadUrl(rawPubDl) && isSameOriginUrl(rawPubDl, feedUrl))
+                ? rawPubDl
+                : fallbackDl;
+              candidates.push({
+                ...data2.latest,
+                source: 'public',
+                downloadUrl: safePubDl,
+                authHeader: ''
+              });
+            }
+          } else if (!candidates.length && !lastCheckErr) {
+            lastCheckErr = Error(
+              r2.status === 404
+                ? '官方云端更新通道暂未发布新版本'
+                : (data2.error || `检查官方更新源失败 (HTTP ${r2.status})`)
+            );
+          }
+        } catch (e) {
+          if (!candidates.length && !lastCheckErr) lastCheckErr = e;
+        }
+      }
+
+      if (!candidates.length && lastCheckErr) {
+        if (!quiet) throw lastCheckErr;
+        return { ok: false, currentVersion, hasUpdate: false, latest: null };
+      }
+
+      const installedSha = String(cfg.installedUpdateSha256 || '').trim().toLowerCase();
+      for (const c of candidates) {
+        const cmp = compareVersions(c.version, currentVersion);
+        const candSha = String(c.sha256 || '').trim().toLowerCase();
+        const validSha = /^[0-9a-f]{64}$/.test(candSha);
+        const validHostSha = /^[0-9a-f]{64}$/.test(hostPackagedXpiSha256);
+        const isHotfix = (cmp === 0) && validSha
+          && (validHostSha || c.isPatch === true)
+          && (!validHostSha || candSha !== hostPackagedXpiSha256)
+          && (!installedSha || candSha !== installedSha || (validHostSha && hostPackagedXpiSha256 !== installedSha));
+        c.isHotfixPatch = isHotfix;
+      }
+
+      candidates.sort((a, b) => {
+        const vc = compareVersions(b.version, a.version);
+        if (vc !== 0) return vc;
+        return (b.isHotfixPatch ? 1 : 0) - (a.isHotfixPatch ? 1 : 0);
+      });
+      const latest = candidates[0] || null;
+      const hasUpdate = !!(latest && latest.version && (compareVersions(latest.version, currentVersion) > 0 || latest.isHotfixPatch));
+      const prev = runtimeState.softwareUpdate || {};
+      runtimeState.softwareUpdate = {
+        ...prev,
+        checkedAt: Date.now(),
+        currentVersion,
+        latest,
+        hasUpdate,
+        autoUpdate: cfg.autoUpdate !== false
+      };
+      if (hasUpdate) {
+        const tag = latest.isHotfixPatch ? `同版本热修复补丁 v${latest.version}` : `新版本 v${latest.version}`;
+        log('info', `发现云端${tag}（当前 v${currentVersion}）：${latest.filename || ''}`);
+        if (autoApply && cfg.autoUpdate !== false && hostInstanceMode !== 'test') {
+          void applySoftwareUpdate({ waitUntilIdle: true }).catch(err => {
+            log('warn', '后台无感热更新暂未应用：' + (err?.message || err));
+          });
+        }
+      }
+      notify();
+      return { ok: true, currentVersion, latest, hasUpdate };
+    }
+
+    async function applySoftwareUpdate({ waitUntilIdle = false } = {}) {
+      if (applyInFlight) return applyInFlight;
+      applyInFlight = (async () => {
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+        const chk = runtimeState.softwareUpdate?.latest
+          ? runtimeState.softwareUpdate
+          : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
+        const latest = chk?.latest;
+        if (!latest || !latest.version) throw Error('云端暂未发布软件更新包');
+        if (compareVersions(latest.version, currentVersion) < 0 || (compareVersions(latest.version, currentVersion) === 0 && !latest.isHotfixPatch)) {
+          return { ok: false, skipped: true, reason: 'already_up_to_date', currentVersion };
+        }
+        if (!latest.sha256 || !/^[0-9a-f]{64}$/i.test(String(latest.sha256))) {
+          throw Error('云端更新包缺少有效的 SHA-256 签名校验值，已拒绝热更新');
+        }
+        if (!isSafeUpdateDownloadUrl(latest.downloadUrl)) {
+          throw Error('安全限制：热更新包下载地址必须使用 HTTPS 加密连接');
+        }
+        const privBase = safeWorkerBase(cfg.workerUrl);
+        if (latest.authHeader && (!privBase || !isSameOriginUrl(latest.downloadUrl, privBase))) {
+          throw Error('安全限制：禁止向跨源下载地址发送鉴权凭据');
+        }
+        const fname = String(latest.filename || '').toLowerCase();
+        if (fname && !fname.endsWith('.xpi')) {
+          throw Error(`当前云端包（${latest.filename}）为完整安装程序，请点击「下载更新包」覆盖安装`);
+        }
+        if (hostInstanceMode === 'test' && waitUntilIdle) {
+          return { ok: false, skipped: true, reason: 'test_instance_mode' };
+        }
+
+        if (waitUntilIdle && typeof deps.isIdleForUpdate === 'function') {
+          while (!stopped) {
+            const idle = await deps.isIdleForUpdate().catch(() => true);
+            if (idle) break;
+            if (!runtimeState.softwareUpdate?.pendingIdleApply) {
+              runtimeState.softwareUpdate = { ...(runtimeState.softwareUpdate || {}), pendingIdleApply: true };
+              log('info', `检测到任务运行中或存在未锁密码库/未保存草稿，v${latest.version} 热更新已进入安全等待队列（绝不打断操作）`);
+              notify();
+            }
+            await interruptibleSleep(15000, fn => { wakeIdleApplySleep = fn; });
+          }
+          if (stopped) {
+            if (runtimeState.softwareUpdate?.pendingIdleApply) {
+              runtimeState.softwareUpdate = { ...(runtimeState.softwareUpdate || {}), pendingIdleApply: false };
+            }
+            return { ok: false, skipped: true, reason: 'stopped' };
+          }
+        }
+
+        const orig = String(api.runtime?.getURL?.('') || '').replace(/\/+$/, '');
+        if (!orig) throw Error('扩展运行环境不可用');
+        const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+        const hdrs = await getInternalHeaders(orig);
+        hdrs['Content-Type'] = 'application/json';
+
+        runtimeState.softwareUpdate = {
+          ...(runtimeState.softwareUpdate || {}),
+          pendingIdleApply: false,
+          applying: true,
+          lastApplyError: ''
+        };
+        notify();
+
+        try {
+          const appliedSha = String(latest.sha256).toLowerCase();
+          const r = await fetch(`${aiBase}/internal/apply-update?ext=${encodeURIComponent(orig)}`, {
+            method: 'POST',
+            headers: hdrs,
+            body: JSON.stringify({
+              version: latest.version,
+              downloadUrl: latest.downloadUrl,
+              authHeader: latest.authHeader || '',
+              sha256: appliedSha,
+              allowTestInstance: !waitUntilIdle
+            }),
+            signal: AbortSignal.timeout(120000)
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || !data.ok) {
+            throw Error(data.error || `本机无感热升级失败 (HTTP ${r.status})`);
+          }
+          hostPackagedXpiSha256 = appliedSha;
+          cfg.installedUpdateSha256 = appliedSha;
+          await DB.set(KV_MUSE_CFG, cfg).catch(() => {});
+          runtimeState.softwareUpdate = {
+            ...(runtimeState.softwareUpdate || {}),
+            applying: false,
+            hasUpdate: false,
+            appliedVersion: data.version || latest.version,
+            appliedAt: Date.now(),
+            lastApplyError: ''
+          };
+          log('info', `已完成 v${data.version || latest.version} 无感热升级（SHA-256 校验通过，正在秒级热重载）`);
+          notify();
+          return data;
+        } catch (err) {
+          runtimeState.softwareUpdate = {
+            ...(runtimeState.softwareUpdate || {}),
+            applying: false,
+            lastApplyError: err?.message || String(err)
+          };
+          notify();
+          throw err;
+        }
+      })().finally(() => {
+        applyInFlight = null;
+      });
+      return applyInFlight;
+    }
+
+    async function downloadSoftwareUpdate() {
+      const chk = await checkSoftwareUpdate({ quiet: false, autoApply: false });
+      const latest = chk.latest;
+      if (!latest || !latest.version) throw Error('云端暂未发布软件更新包');
+      if (!latest.sha256 || !/^[0-9a-f]{64}$/i.test(String(latest.sha256))) {
+        throw Error('云端更新包缺少有效的 SHA-256 签名校验值，已拒绝下载');
+      }
+      const workerBase = safeWorkerBase(cfg.workerUrl);
+      const dlUrl = latest.downloadUrl || (workerBase ? `${workerBase}/api/v1/software-update/download` : '');
+      if (!isSafeUpdateDownloadUrl(dlUrl)) {
+        throw Error('安全限制：更新包下载地址必须使用 HTTPS 加密连接');
+      }
+      const dlHeaders = {};
+      if (latest.authHeader && workerBase && isSameOriginUrl(dlUrl, workerBase)) {
+        dlHeaders.Authorization = latest.authHeader;
+      } else if (workerBase && isSameOriginUrl(dlUrl, workerBase) && dlUrl.includes('/api/v1/')) {
+        const { museToken, bridgeSecret } = await getSecrets();
+        const bearer = museToken || bridgeSecret;
+        if (bearer) dlHeaders.Authorization = `Bearer ${bearer}`;
+      }
+      const r = await fetch(dlUrl, {
+        method: 'GET',
+        headers: dlHeaders,
+        signal: AbortSignal.timeout(120000)
+      });
+      if (!r.ok) {
+        const errJson = await r.json().catch(() => ({}));
+        throw Error(errJson.error || `下载更新包失败 (HTTP ${r.status})`);
+      }
+      const buf = await r.arrayBuffer();
+      const actualSha = await sha256HexFromBuf(buf);
+      if (actualSha !== String(latest.sha256).toLowerCase()) {
+        throw Error('云端更新包 SHA-256 校验失败，已中止下载');
+      }
+      const filename = String(latest.filename || `flow-ext-${latest.version}.xpi`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      if (api.downloads?.download) {
+        const blob = new Blob([buf], { type: 'application/octet-stream' });
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          await api.downloads.download({
+            url: blobUrl,
+            filename,
+            conflictAction: 'overwrite',
+            saveAs: false
+          });
+        } finally {
+          setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }, 15000);
+        }
+      }
+      log('info', `已从云端下载并校验更新包 ${filename}（v${latest.version}，SHA256=${actualSha.slice(0, 12)}…）`);
+      return { ok: true, version: latest.version, filename, sha256: actualSha, size: buf.byteLength };
+    }
+
+    async function publishSoftwareUpdate({ version, filename, notes = '', dataBase64, isPublic = true } = {}) {
+      await loaded;
+      if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
+      const ver = String(version || '').trim();
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.3）');
+      const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
+      if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
+      const binStr = atob(b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      const sha256 = await sha256HexFromBuf(bytes.buffer);
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      const { museToken, bridgeSecret } = await getSecrets();
+      const bearer = museToken || bridgeSecret;
+      if (!bearer) throw Error('API 密钥尚未解锁');
+      const r = await fetch(`${base}/api/v1/software-update`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          'Content-Type': 'application/octet-stream',
+          'X-Update-Version': ver,
+          'X-Update-Filename': encodeURIComponent(String(filename || `flow-ext-${ver}.xpi`)),
+          'X-Update-Sha256': sha256,
+          'X-Update-Notes': encodeURIComponent(String(notes || '')),
+          'X-Update-Public': isPublic === false ? '0' : '1'
+        },
+        body: bytes,
+        signal: AbortSignal.timeout(120000)
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        if (isIgnorableLegacyPrivateUpdateError(r.status, data?.error)) {
+          throw Error('当前私人云网关版本较旧（v1.5.0），请先在「部署与网关管理 → 更新网关（保留密钥）」一键升级网关后再上传发布');
+        }
+        throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
+      }
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+      runtimeState.softwareUpdate = {
+        checkedAt: Date.now(),
+        currentVersion: curVer,
+        latest: data.manifest ? { ...data.manifest, downloadUrl: `${base}/release/download` } : null,
+        hasUpdate: compareVersions(data.manifest?.version, curVer) > 0,
+        autoUpdate: cfg.autoUpdate !== false
+      };
+      notify();
+      log('info', `已发布云端软件更新包 v${ver}（${data.storageBackend || 'do-sqlite'}，${Math.round(bytes.byteLength / 1024)} KB）`);
+      return data;
+    }
+
+    // Ask Cloudflare Worker to pull a finished cloud video URL directly into Muse Server (R2) and/or Google Drive resumable uploadUrl
+    async function cloudTransfer({ taskId, sourceUrl, fileName, mimeType = 'video/mp4', driveUploadUrl = '', storeInMuseServer } = {}) {
+      await loaded;
+      if (!cfg.enabled || !isConfigured()) return null;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      const { bridgeSecret } = await getSecrets();
+      if (!base || !bridgeSecret) return null;
+
+      const wantStore = storeInMuseServer !== undefined ? !!storeInMuseServer : (cfg.storeInMuseServer !== false);
+      if (!driveUploadUrl && !wantStore) return null;
+
+      const r = await fetch(`${base}/bridge/transfer`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bridgeSecret}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          taskId: taskId || '',
+          sourceUrl,
+          fileName: fileName || `${taskId || Date.now()}.mp4`,
+          mimeType,
+          driveUploadUrl: driveUploadUrl || '',
+          storeInMuseServer: wantStore
+        }),
+        signal: AbortSignal.timeout(300000)
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        throw Error(data.error || `云端中继直传失败（HTTP ${r.status}）`);
+      }
+      return data; // { ok: true, cloudVideoUrl, driveUploaded, driveMeta, bytes }
+    }
+
+    function stripProtoKeys(val, depth = 0) {
+      if (depth > 20 || val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(v => stripProtoKeys(v, depth + 1));
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = stripProtoKeys(v, depth + 1);
+      }
+      return out;
+    }
+
+    async function handleIncomingRequest(req, base, bridgeSecret) {
+      let out;
+      try {
+        const reqPath = String(req?.path || '');
+        if (reqPath === '/api/v1/software-update' || reqPath.startsWith('/api/v1/software-update/')) {
+          out = {
+            status: '200 OK',
+            data: { ok: true, available: false, latest: null, legacyWorker: true }
+          };
+        } else {
+          if (!deps.getRouteHandler) throw Error('AI 路由处理器未就绪');
+          const routeFn = deps.getRouteHandler();
+          if (!routeFn) throw Error('AI 路由处理器尚未初始化');
+
+          const cleanQuery = stripProtoKeys(req.query && typeof req.query === 'object' ? req.query : {});
+          const cleanBody = req.body && typeof req.body === 'object' ? stripProtoKeys(req.body) : req.body;
+          const enriched = {
+            ...req,
+            remote: true,
+            source: 'muse',
+            query: cleanQuery,
+            body: cleanBody
+          };
+          // Default remote batch/task submissions to configured delivery mode without clobbering explicit deliveryMode or forcing Drive when unconfigured
+          if (req.method === 'POST' && ['/api/v1/batches', '/api/v1/tasks', '/api/v1/long-tasks'].includes(req.path) && enriched.body && typeof enriched.body === 'object') {
+            enriched.body.remote = true;
+            const explicitMode = ['cloud', 'both', 'local'].includes(String(enriched.body.deliveryMode || '').toLowerCase())
+              ? String(enriched.body.deliveryMode).toLowerCase()
+              : '';
+            enriched.body.deliveryMode = explicitMode || cfg.defaultDeliveryMode || 'cloud';
+            if (enriched.body.uploadToDrive === undefined && typeof deps.isDriveConfigured === 'function' && deps.isDriveConfigured()) {
+              enriched.body.uploadToDrive = true;
+            }
+          }
+          out = await routeFn(enriched);
+        }
+      } catch (e) {
+        out = {
+          status: '400 Bad Request',
+          data: { ok: false, error: String(e && e.message || e) }
+        };
+      }
+
+      runtimeState.handledCount += 1;
+      await fetch(`${base}/bridge/reply`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bridgeSecret}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          id: req.id,
+          status: out.status || '200 OK',
+          data: out.data
+        }),
+        signal: AbortSignal.timeout(20000)
+      }).catch(e => {
+        log('warn', `回传 Muse 指令结果失败（${req.id}）：${e.message || e}`);
+      });
+    }
+
+    async function pollLoop() {
+      if (loopRunning) return;
+      loopRunning = true;
+      let backoff = 2000;
+      let syncedDocsSig = '';
+      let didHealLegacyKey = false;
+      while (!stopped) {
+        await loaded;
+        if (!hostBootFetched) await ensureHostBootstrap().catch(() => {});
+        if (hostInstanceMode === 'test') {
+          runtimeState.connected = false;
+          runtimeState.lastError = '测试窗口已自动隔离云端轮询（避免抢占主窗口指令）';
+          break;
+        }
+        if (!cfg.enabled || !isConfigured()) {
+          if (runtimeState.connected) {
+            runtimeState.connected = false;
+            notify();
+          }
+          break;
+        }
+        if (V.isLocked() || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked())) {
+          runtimeState.connected = false;
+          runtimeState.lastError = '等待解锁主密码';
+          await interruptibleSleep(5000, fn => { wakePollSleep = fn; });
+          continue;
+        }
+        try {
+          const base = safeWorkerBase(cfg.workerUrl);
+          if (!base) break;
+          const { bridgeSecret } = await getSecrets();
+          await refreshKeyMask();
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.3';
+
+          // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
+          if (!runtimeState.connected) {
+            try {
+              const pingRes = await fetch(`${base}/bridge/ping`, {
+                method: 'POST',
+                cache: 'no-store',
+                headers: {
+                  Authorization: `Bearer ${bridgeSecret}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ version }),
+                signal: AbortSignal.timeout(8000)
+              });
+              const pingData = await pingRes.json().catch(() => ({}));
+              if (pingRes.ok && pingData.ok) {
+                log('info', `已连接云端网关：${base}`);
+                runtimeState.connected = true;
+                runtimeState.lastConnectedAt = Date.now();
+                runtimeState.lastError = '';
+                lastProbeHint = '';
+                runtimeState.r2Available = !!pingData.r2Available;
+                backoff = 2000;
+                notify();
+              }
+            } catch (_) {}
+          }
+
+          let snapshot = null;
+          let aiDocs = null;
+          let candidateDocsSig = '';
+          if (deps.getRouteHandler) {
+            const routeFn = deps.getRouteHandler();
+            if (routeFn) {
+              const st = await routeFn({ method: 'GET', path: '/api/v1/status', remote: true, query: {}, body: {} }).catch(() => null);
+              if (st?.data?.ok) snapshot = st.data;
+              // Sync latest AI usage manual & H3 skills to Cloudflare Worker whenever software updates or reconnects
+              if (!syncedDocsSig || !runtimeState.connected) {
+                const docRes = await routeFn({ method: 'GET', path: '/api/v1/ai-docs', remote: true, query: {}, body: {} }).catch(() => null);
+                if (docRes?.data?.ok && docRes.data.manual) {
+                  aiDocs = docRes.data;
+                  candidateDocsSig = `${aiDocs.version}:${aiDocs.manual.length}:${(aiDocs.h3SkillGuide || '').length}`;
+                  if (candidateDocsSig === syncedDocsSig) aiDocs = null;
+                }
+              }
+            }
+          }
+
+          const ctl = new AbortController();
+          activeAbort = ctl;
+          const timeoutId = setTimeout(() => ctl.abort(), 32000);
+          let res;
+          try {
+            res = await fetch(`${base}/bridge/poll`, {
+              method: 'POST',
+              cache: 'no-store',
+              headers: {
+                Authorization: `Bearer ${bridgeSecret}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify({
+                waitMs: 24000,
+                version,
+                snapshot,
+                ...(aiDocs ? { aiDocs } : {})
+              }),
+              signal: ctl.signal
+            });
+          } finally {
+            clearTimeout(timeoutId);
+            if (activeAbort === ctl) activeAbort = null;
+          }
+
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            throw Error(data.error || `HTTP ${res.status}`);
+          }
+          if (candidateDocsSig) syncedDocsSig = candidateDocsSig;
+
+          const wasConnected = runtimeState.connected;
+          if (!wasConnected) {
+            log('info', `已连接云端网关：${base}`);
+          }
+          runtimeState.connected = true;
+          runtimeState.lastConnectedAt = Date.now();
+          runtimeState.lastError = '';
+          lastProbeHint = '';
+          runtimeState.r2Available = !!data.r2Available;
+          backoff = 2000;
+          if (!wasConnected) notify();
+
+          const reqs = Array.isArray(data.requests) ? data.requests : [];
+          for (const req of reqs) {
+            void handleIncomingRequest(req, base, bridgeSecret);
+          }
+        } catch (e) {
+          if (stopped) break;
+          const rawMsg = String(e && e.message || e);
+          // One-time self-heal: if a legacy non-fbk_* token (e.g. muse_*) was imported in local non-vault mode and rejected with 401,
+          // upgrade once to a permanent fbk_* self-provisioned key; never touch vault-managed secrets or rotate an existing fbk_* key.
+          if (!didHealLegacyKey && !vaultHooks.isConfigured() && !cfg.inVault && /API 密钥校验失败|HTTP 401/.test(rawMsg) && !V.isLocked()) {
+            const cur = await getSecrets().catch(() => null);
+            if (cur?.bridgeSecret && !/^fbk_[0-9a-f]{32,128}$/i.test(cur.bridgeSecret)) {
+              didHealLegacyKey = true;
+              const healedKey = generateDeviceApiKey();
+              const sealed = await V.enc(healedKey);
+              cfg = { ...cfg, bridgeSecret: sealed, museToken: sealed };
+              cachedKeyMask = maskApiKey(healedKey);
+              await DB.set(KV_MUSE_CFG, cfg);
+              log('info', '检测到历史旧格式密钥已失效，已自动修复为永久专属密钥');
+              notify();
+              continue;
+            }
+          }
+          const isAuthErr = /API 密钥校验失败|HTTP 401|\b401\b/i.test(rawMsg);
+          const isNetErr = /NetworkError|Failed to fetch|Load failed|fetch/i.test(rawMsg);
+          const flushed = isNetErr ? await flushBrowserNetCache({ force: false }) : kernelNetManaged;
+          const inFirst20s = runtimeState.lastDeployedAt && (Date.now() - runtimeState.lastDeployedAt < 20000);
+          const friendly = isAuthErr
+            ? 'API 密钥与云端不匹配，请重新部署或核对密钥。'
+            : isNetErr
+              ? await diagnoseWorkerNetworkError(rawMsg, flushed)
+              : rawMsg.slice(0, 160);
+          if (!/abort/i.test(rawMsg)) {
+            const changed = runtimeState.connected || runtimeState.lastError !== friendly;
+            runtimeState.connected = false;
+            runtimeState.lastError = friendly;
+            if (changed) notify();
+          }
+          await interruptibleSleep(inFirst20s ? 2000 : backoff, fn => { wakePollSleep = fn; });
+          if (!inFirst20s) backoff = Math.min(6000, Math.round(backoff * 1.4));
+        }
+      }
+      loopRunning = false;
+    }
+
+    let cachedBridgeHostSecret = '';
+    async function getInternalHeaders(orig) {
+      const hdrs = { 'X-BAM-Ext': '1' };
+      if (!cachedBridgeHostSecret && orig) {
+        try {
+          const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+          const bRes = await fetch(`${aiBase}/internal/bootstrap?ext=${encodeURIComponent(orig)}`, {
+            headers: hdrs,
+            signal: AbortSignal.timeout(3000)
+          });
+          const bJson = await bRes.json().catch(() => null);
+          if (bJson?.ok && bJson.bridgeSecret) cachedBridgeHostSecret = bJson.bridgeSecret;
+          if (bJson?.instanceMode) hostInstanceMode = String(bJson.instanceMode);
+        } catch (_) {}
+      }
+      if (cachedBridgeHostSecret) hdrs['X-BAM-Bridge'] = cachedBridgeHostSecret;
+      return hdrs;
+    }
+
+    async function loadWorkerSource() {
+      const extUrl = api.runtime?.getURL?.('tools/mcp-worker/worker.js');
+      if (extUrl) {
+        const r = await fetch(extUrl).catch(() => null);
+        if (r?.ok) return await r.text();
+      }
+      const orig = String(api.runtime?.getURL?.('') || '').replace(/\/+$/, '');
+      if (orig) {
+        try {
+          const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+          const r = await fetch(`${aiBase}/internal/worker-source?ext=${encodeURIComponent(orig)}`, {
+            headers: await getInternalHeaders(orig),
+            signal: AbortSignal.timeout(5000)
+          });
+          const j = await r.json().catch(() => null);
+          if (j?.ok && j.source) return j.source;
+        } catch (_) {}
+      }
+      throw Error('找不到 worker.js 源码文件，请确认软件安装包完整');
+    }
+
+    async function cfApi(path, token, opts = {}) {
+      let res = null;
+      let lastNetErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          res = await fetch(`https://api.cloudflare.com/client/v4${path}`, {
+            method: opts.method || 'GET',
+            credentials: 'omit',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              ...(opts.headers || {})
+            },
+            body: opts.body,
+            signal: AbortSignal.timeout(opts.timeoutMs || 30000)
+          });
+          lastNetErr = null;
+          break;
+        } catch (e) {
+          lastNetErr = e;
+          if (attempt < 2) {
+            await flushBrowserNetCache({ force: true }).catch(() => {});
+            await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+          }
+        }
+      }
+      if (lastNetErr) {
+        throw Error(`连接 api.cloudflare.com 失败（请检查代理/网络是否可访问 Cloudflare）：${lastNetErr.message || lastNetErr}`);
+      }
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.success === false) {
+        const msg = json?.errors?.map(e => e.message).filter(Boolean).join('; ') || json?.message || `HTTP ${res.status}`;
+        throw Error(`Cloudflare API 失败：${msg}`);
+      }
+      return json.result;
+    }
+
+    async function deployWorkerWithToken({ token, accountId, workerName }) {
+      const cleanToken = String(token || '').trim();
+      if (!cleanToken) throw Error('Cloudflare 凭据为空');
+      await loaded;
+      await V.ready;
+
+      setDeployStage('1/4 正在检查 Cloudflare 账号与免费子域名…');
+      try {
+        const source = await loadWorkerSource();
+
+        let accId = String(accountId || '').trim();
+        if (!accId) {
+          const accs = await cfApi('/accounts?per_page=10', cleanToken);
+          if (!Array.isArray(accs) || !accs.length) {
+            throw Error('该 Cloudflare 账号下未找到可用 Account，请确认已开通 Workers 免费计划');
+          }
+          accId = accs[0].id;
+        }
+
+        let subdomain = '';
+        try {
+          const subRes = await cfApi(`/accounts/${accId}/workers/subdomain`, cleanToken);
+          subdomain = subRes?.subdomain || '';
+        } catch (_) {}
+        if (!subdomain) {
+          let lastSubErr = null;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const trySlug = 'huohu-' + generateDeviceApiKey().slice(4, 12);
+            try {
+              const created = await cfApi(`/accounts/${accId}/workers/subdomain`, cleanToken, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ subdomain: trySlug })
+              });
+              subdomain = created?.subdomain || trySlug;
+              if (subdomain) break;
+            } catch (e) {
+              lastSubErr = e;
+            }
+          }
+          if (!subdomain) {
+            throw lastSubErr || Error('无法创建 Cloudflare workers.dev 免费子域名');
+          }
+        }
+
+        let scriptName = String(workerName || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '');
+        if (!scriptName) {
+          const curBase = safeWorkerBase(cfg.workerUrl);
+          const escapedSub = subdomain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const m = curBase.match(new RegExp(`^https:\\/\\/([a-z0-9-]+)\\.${escapedSub}\\.workers\\.dev$`, 'i'));
+          scriptName = m ? m[1].toLowerCase() : ('huohu-mcp-' + generateDeviceApiKey().slice(4, 10));
+        }
+
+        let existingTag = '';
+        try {
+          const svc = await cfApi(`/accounts/${accId}/workers/services/${scriptName}`, cleanToken);
+          existingTag = svc?.default_environment?.script?.migration_tag || '';
+        } catch (_) {}
+
+        setDeployStage('2/4 正在上传私人云网关脚本与专属加密密钥…');
+        const curSecrets = await getSecrets().catch(() => ({}));
+        const existingKey = String(curSecrets.museToken || curSecrets.bridgeSecret || '').trim();
+        const freshKey = /^fbk_[A-Za-z0-9_-]{12,}$/.test(existingKey) ? existingKey : generateDeviceApiKey();
+        const jwtSecret = generateDeviceApiKey() + generateDeviceApiKey().slice(4);
+        const metadata = {
+          main_module: 'worker.js',
+          compatibility_date: '2026-03-01',
+          bindings: [
+            { type: 'durable_object_namespace', name: 'FLOW_HUB', class_name: 'FlowBrowserHub' },
+            { type: 'secret_text', name: 'MUSE_API_TOKEN', text: freshKey },
+            { type: 'secret_text', name: 'BRIDGE_SECRET', text: freshKey },
+            { type: 'secret_text', name: 'OAUTH_SIGNING_SECRET', text: jwtSecret }
+          ]
+        };
+        if (!existingTag) {
+          metadata.migrations = {
+            new_tag: 'v1',
+            new_sqlite_classes: ['FlowBrowserHub']
+          };
+        }
+
+        const fd = new FormData();
+        fd.set('metadata', JSON.stringify(metadata));
+        if (typeof File === 'function') {
+          fd.set('worker.js', new File([source], 'worker.js', { type: 'application/javascript+module' }));
+        } else {
+          fd.set('worker.js', new Blob([source], { type: 'application/javascript+module' }), 'worker.js');
+        }
+
+        await cfApi(`/accounts/${accId}/workers/scripts/${scriptName}`, cleanToken, {
+          method: 'PUT',
+          body: fd,
+          timeoutMs: 60000
+        });
+
+        setDeployStage('3/4 正在开启 workers.dev 访问路由…');
+        try {
+          await cfApi(`/accounts/${accId}/workers/scripts/${scriptName}/subdomain`, cleanToken, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true })
+          });
+        } catch (_) {
+          await cfApi(`/accounts/${accId}/workers/scripts/${scriptName}/subdomain`, cleanToken, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true })
+          });
+        }
+
+        const workerUrl = `https://${scriptName}.${subdomain}.workers.dev`;
+        runtimeState.lastDeployedAt = Date.now();
+        await saveConfig({
+          enabled: true,
+          workerUrl,
+          bridgeSecret: freshKey,
+          museToken: freshKey,
+          defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
+          storeInMuseServer: true
+        });
+
+        setDeployStage('4/4 正在等待全球边缘节点生效并验证连通…');
+        // Wait briefly for Cloudflare edge DNS to publish the new subdomain, then flush Firefox DNS before pinging
+        await new Promise(r => setTimeout(r, 2000));
+        let pingOk = false;
+        for (let i = 0; i < 8; i++) {
+          await flushBrowserNetCache({ force: true });
+          const st = await testConnection({ quiet: true }).catch(() => null);
+          if (st?.ok) {
+            pingOk = true;
+            break;
+          }
+          await new Promise(r => setTimeout(r, 2000));
+        }
+
+        runtimeState.deploying = false;
+        runtimeState.deployStatus = '';
+        if (pingOk) {
+          runtimeState.lastError = '';
+        } else if (!runtimeState.lastError) {
+          runtimeState.lastError = await diagnoseWorkerNetworkError('NetworkError when attempting to fetch resource.', kernelNetManaged);
+        }
+        notify();
+        log('info', `私人 Cloudflare 云网关部署成功：${workerUrl} - ${pingOk ? '已连通' : '等待边缘节点就绪'}`);
+        return {
+          ok: true,
+          pendingPropagation: !pingOk,
+          accountId: accId,
+          scriptName,
+          workerUrl,
+          mcpUrl: `${workerUrl}/mcp`,
+          state: publicState()
+        };
+      } catch (err) {
+        runtimeState.deploying = false;
+        runtimeState.deployStatus = '';
+        runtimeState.lastError = err?.message || String(err);
+        log('error', '私人 Cloudflare 云网关部署失败：' + runtimeState.lastError);
+        notify();
+        throw err;
+      }
+    }
+
+    function toBase64Url(bytes) {
+      let s = '';
+      for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    async function provisionCloudflare(opts = {}) {
+      setDeployStage('正在等待浏览器完成 Cloudflare 登录授权…');
+      const callerTabId = Number(opts.callerTabId) || 0;
+      let authTab = null;
+      const closeAuthTabAndFocusCaller = async () => {
+        if (callerTabId > 0) {
+          try { await api.tabs?.update?.(callerTabId, { active: true }); } catch (_) {}
+        }
+        if (authTab?.id) {
+          try { await api.tabs?.remove?.(authTab.id); } catch (_) {}
+          authTab = null;
+        }
+      };
+
+      try {
+        const orig = String(api.runtime?.getURL?.('') || '').replace(/\/+$/, '');
+        if (!orig) throw Error('扩展 Origin 不可用');
+        const hdrs = await getInternalHeaders(orig);
+        const aiBase = root.BAM_AI_ORIGIN || 'http://127.0.0.1:19774';
+        let useHostCallback = false;
+        let oauthState = '';
+        let redirectUri = 'http://localhost:8976/oauth/callback';
+        try {
+          const startRes = await fetch(`${aiBase}/internal/cf-oauth-start?ext=${encodeURIComponent(orig)}`, {
+            method: 'POST',
+            headers: hdrs,
+            signal: AbortSignal.timeout(5000)
+          });
+          const startData = await startRes.json().catch(() => ({}));
+          if (startRes.ok && startData?.ok && startData.state) {
+            useHostCallback = true;
+            oauthState = startData.state;
+            redirectUri = startData.redirectUri || redirectUri;
+          }
+        } catch (_) {}
+
+        if (!oauthState) {
+          const stBytes = new Uint8Array(18);
+          crypto.getRandomValues(stBytes);
+          oauthState = toBase64Url(stBytes);
+        }
+
+        const verifierBytes = new Uint8Array(32);
+        crypto.getRandomValues(verifierBytes);
+        const codeVerifier = toBase64Url(verifierBytes);
+        const challengeHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier)));
+        const codeChallenge = toBase64Url(challengeHash);
+
+        const authUrl = 'https://dash.cloudflare.com/oauth2/auth?' + new URLSearchParams({
+          response_type: 'code',
+          client_id: CF_CLIENT_ID,
+          redirect_uri: redirectUri,
+          scope: CF_OAUTH_SCOPES,
+          state: oauthState,
+          code_challenge: codeChallenge,
+          code_challenge_method: 'S256'
+        }).toString();
+
+        let capturedCode = '';
+        let capturedErr = '';
+        const onTabUpdated = (tabId, changeInfo, tab) => {
+          const u = changeInfo?.url || tab?.url || '';
+          if (!u || !u.startsWith('http://localhost:8976/oauth/callback')) return;
+          if (authTab?.id && tabId !== authTab.id) return;
+          try {
+            const parsed = new URL(u);
+            const st = parsed.searchParams.get('state') || '';
+            if (st && st !== oauthState) return;
+            capturedErr = parsed.searchParams.get('error_description') || parsed.searchParams.get('error') || '';
+            capturedCode = parsed.searchParams.get('code') || '';
+          } catch (_) {}
+        };
+        api.tabs?.onUpdated?.addListener?.(onTabUpdated);
+
+        try {
+          authTab = await api.tabs.create({ url: authUrl, active: true });
+
+          const deadline = Date.now() + 180000;
+          let code = '', pollFails = 0;
+          while (Date.now() < deadline) {
+            if (capturedErr) {
+              await closeAuthTabAndFocusCaller();
+              throw Error(`Cloudflare 授权未完成：${capturedErr}`);
+            }
+            if (capturedCode) {
+              code = capturedCode;
+              await closeAuthTabAndFocusCaller();
+              break;
+            }
+            await new Promise(r => setTimeout(r, 800));
+            if (capturedErr || capturedCode) continue;
+            if (useHostCallback) {
+              const pollRes = await fetch(`${aiBase}/internal/cf-oauth-poll?ext=${encodeURIComponent(orig)}`, {
+                headers: hdrs,
+                signal: AbortSignal.timeout(3000)
+              }).catch(() => null);
+              if (!pollRes) {
+                pollFails++;
+                if (pollFails >= 8) useHostCallback = false;
+                continue;
+              }
+              pollFails = 0;
+              const poll = await pollRes.json().catch(() => null);
+              if (poll?.done) {
+                await closeAuthTabAndFocusCaller();
+                if (poll.error) throw Error(`Cloudflare 授权未完成：${poll.error}`);
+                if (poll.code) { code = poll.code; break; }
+              }
+            }
+          }
+          if (!code) {
+            await closeAuthTabAndFocusCaller();
+            throw Error('等待 Cloudflare 登录授权超时（180 秒），请重试');
+          }
+
+          setDeployStage('已收到授权，正在换取临时部署凭据…');
+          let tokRes = null;
+          let tokNetErr = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              tokRes = await fetch('https://dash.cloudflare.com/oauth2/token', {
+                method: 'POST',
+                credentials: 'omit',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                  grant_type: 'authorization_code',
+                  client_id: CF_CLIENT_ID,
+                  code,
+                  redirect_uri: redirectUri,
+                  code_verifier: codeVerifier
+                }).toString(),
+                signal: AbortSignal.timeout(20000)
+              });
+              tokNetErr = null;
+              break;
+            } catch (e) {
+              tokNetErr = e;
+              if (attempt < 2) {
+                await flushBrowserNetCache({ force: true }).catch(() => {});
+                await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+              }
+            }
+          }
+          if (tokNetErr) {
+            throw Error(`连接 dash.cloudflare.com/oauth2/token 失败（请检查网络/代理）：${tokNetErr.message || tokNetErr}`);
+          }
+          const tokData = await tokRes.json().catch(() => ({}));
+          if (!tokRes.ok || !tokData?.access_token) {
+            throw Error(tokData?.error_description || tokData?.error || `换取 Cloudflare Token 失败（HTTP ${tokRes.status}）`);
+          }
+
+          try {
+            return await deployWorkerWithToken({
+              token: tokData.access_token,
+              workerName: opts.workerName
+            });
+          } finally {
+            // Security best practice: revoke temporary OAuth token immediately after provisioning finishes
+            await fetch('https://dash.cloudflare.com/oauth2/revoke', {
+              method: 'POST',
+              credentials: 'omit',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                client_id: CF_CLIENT_ID,
+                token: tokData.refresh_token || tokData.access_token,
+                token_type_hint: tokData.refresh_token ? 'refresh_token' : 'access_token'
+              }).toString(),
+              signal: AbortSignal.timeout(8000)
+            }).catch(() => {});
+          }
+        } finally {
+          api.tabs?.onUpdated?.removeListener?.(onTabUpdated);
+        }
+      } catch (err) {
+        await closeAuthTabAndFocusCaller();
+        runtimeState.deploying = false;
+        runtimeState.deployStatus = '';
+        runtimeState.lastError = err?.message || String(err);
+        log('error', '私人 Cloudflare 一键授权部署失败：' + runtimeState.lastError);
+        notify();
+        throw err;
+      }
+    }
+
+    async function dispatch(msg = {}) {
+      const op = msg.op;
+      if (op === 'state') {
+        await loaded;
+        if (!hasAnySecret() && !V.isLocked() && (!vaultHooks.isConfigured() || vaultHooks.isUnlocked())) {
+          await ensureProvisioned();
+        }
+        await refreshKeyMask();
+        return publicState();
+      }
+      if (op === 'credentials') return getCredentials();
+      if (op === 'resetKey') return resetKey(msg.workerUrl);
+      if (op === 'saveConfig') return saveConfig(msg.config || msg);
+      if (op === 'test') return testConnection();
+      if (op === 'connectorPrompt') return getConnectorPrompt();
+      if (op === 'provisionCloudflare') return provisionCloudflare(msg);
+      if (op === 'deployWithApiToken') return deployWorkerWithToken({ token: msg.apiToken || msg.token, accountId: msg.accountId, workerName: msg.workerName });
+      if (op === 'checkSoftwareUpdate') return checkSoftwareUpdate({ quiet: !!msg.quiet, autoApply: !!msg.autoApply });
+      if (op === 'applySoftwareUpdate') return applySoftwareUpdate({ waitUntilIdle: !!msg.waitUntilIdle });
+      if (op === 'downloadSoftwareUpdate') return downloadSoftwareUpdate();
+      if (op === 'publishSoftwareUpdate') return publishSoftwareUpdate(msg);
+      throw Error('未知的远程 MCP 云桥接指令：' + op);
+    }
+
+    function connect() {
+      stopped = false;
+      loaded.then(() => ensureProvisioned()).then(() => {
+        if (stopped) return;
+        if (cfg.enabled && isConfigured()) {
+          void pollLoop();
+        }
+        if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
+        startupUpdateTimer = setTimeout(() => {
+          if (!stopped) void checkSoftwareUpdate({ quiet: true, autoApply: cfg.autoUpdate !== false }).catch(() => {});
+        }, 10000);
+        if (startupUpdateTimer && typeof startupUpdateTimer.unref === 'function') startupUpdateTimer.unref();
+
+        if (periodicUpdateTimer) clearInterval(periodicUpdateTimer);
+        periodicUpdateTimer = setInterval(() => {
+          if (!stopped && cfg.autoUpdate !== false) {
+            void checkSoftwareUpdate({ quiet: true, autoApply: true }).catch(() => {});
+          }
+        }, 4 * 3600 * 1000);
+        if (periodicUpdateTimer && typeof periodicUpdateTimer.unref === 'function') periodicUpdateTimer.unref();
+      });
+    }
+
+    function disconnect() {
+      stopped = true;
+      if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = null; }
+      if (periodicUpdateTimer) { clearInterval(periodicUpdateTimer); periodicUpdateTimer = null; }
+      if (activeAbort) {
+        try { activeAbort.abort(); } catch (_) {}
+      }
+      if (wakePollSleep) wakePollSleep();
+      if (wakeIdleApplySleep) wakeIdleApplySleep();
+    }
+
+    function setVaultHooks(hooks = {}) {
+      vaultHooks = { ...vaultHooks, ...hooks };
+    }
+
+    async function exportLegacySecrets() {
+      await loaded;
+      if (V.isLocked()) return null;
+      const bridgeSecret = cfg.bridgeSecret ? await V.dec(cfg.bridgeSecret).catch(() => '') : unlockedSecrets.bridgeSecret;
+      const museToken = cfg.museToken ? await V.dec(cfg.museToken).catch(() => '') : unlockedSecrets.museToken;
+      if (!bridgeSecret && !museToken) return null;
+      return {
+        workerUrl: safeWorkerBase(cfg.workerUrl),
+        bridgeSecret: bridgeSecret || museToken,
+        museToken: museToken || bridgeSecret
+      };
+    }
+
+    async function applyVaultSecrets(sec = null) {
+      await loaded;
+      if (!sec || (!sec.bridgeSecret && !sec.museToken)) {
+        unlockedSecrets = { bridgeSecret: '', museToken: '' };
+        return;
+      }
+      const bs = String(sec.bridgeSecret || sec.museToken || '').trim();
+      const mt = String(sec.museToken || sec.bridgeSecret || '').trim();
+      unlockedSecrets = { bridgeSecret: bs, museToken: mt };
+      cachedKeyMask = maskApiKey(mt || bs);
+      let dirty = false;
+      const secUrl = safeWorkerBase(sec.workerUrl);
+      if (secUrl && !cfg.workerUrl) {
+        cfg.workerUrl = secUrl;
+        dirty = true;
+      }
+      if (cfg.bridgeSecret !== '' || cfg.museToken !== '' || !cfg.inVault || cfg.keyPreview !== cachedKeyMask) {
+        cfg.bridgeSecret = '';
+        cfg.museToken = '';
+        cfg.inVault = true;
+        cfg.keyPreview = cachedKeyMask;
+        dirty = true;
+      }
+      if (dirty) await DB.set(KV_MUSE_CFG, cfg);
+      if (wakePollSleep) wakePollSleep();
+      notify();
+      if (cfg.enabled && isConfigured() && !stopped) void pollLoop();
+    }
+
+    function lockVaultSecrets() {
+      unlockedSecrets = { bridgeSecret: '', museToken: '' };
+      if (cfg.inVault && activeAbort) {
+        try { activeAbort.abort(); } catch (_) {}
+      }
+      if (cfg.inVault && wakePollSleep) wakePollSleep();
+      notify();
+    }
+
+    return {
+      connect,
+      disconnect,
+      isConfigured: () => !!(cfg.enabled && isConfigured()),
+      getDefaultDeliveryMode: () => cfg.defaultDeliveryMode || 'cloud',
+      publicState,
+      saveConfig,
+      testConnection,
+      cloudTransfer,
+      getCredentials,
+      resetKey,
+      checkSoftwareUpdate,
+      applySoftwareUpdate,
+      ensureHostBootstrap,
+      setVaultHooks,
+      exportLegacySecrets,
+      applyVaultSecrets,
+      lockVaultSecrets,
+      dispatch
+    };
+  }
+
+  root.BAMMcpBridge = root.BAMMuseBridge = { createMuseBridge, normalizeWorkerBase, DEFAULT_GATEWAY_URL, DEFAULT_UPDATE_FEED_URL, generateDeviceApiKey, maskApiKey };
+})(typeof globalThis === 'object' ? globalThis : this);

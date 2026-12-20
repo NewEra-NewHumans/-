@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>火狐多账户管理 · 控制台</title>
+<link rel="stylesheet" href="src/tasks.css"><link rel="stylesheet" href="src/themes.css"><script src="src/theme.js"></script></head>
+<body>
+<header class="top">
+  <nav id="tabs" class="tabs" aria-label="控制台主导航"></nav>
+  <span id="run-state" class="pill"></span>
+  <span class="grow"></span>
+  <div class="ctl"><span id="top-version" class="top-ver muted"></span><button id="top-update-btn" class="pill on top-upd-btn" type="button" hidden></button><label class="inline"><span data-t="concurrency"></span><select id="concurrency"></select></label>
+  <button id="toggle-run" class="primary" type="button"></button>
+  <button id="gear" class="gear-btn" type="button" aria-label="设置" title="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>设置</span></button></div>
+</header>
+<p id="global-hint" class="hint bad" hidden></p>
+
+<main>
+  <!-- ===== 新建任务 ===== -->
+  <section id="tab-create" class="tab" hidden>
+    <div class="card bar">
+      <span class="lbl" data-t="platform"></span><div id="platforms" class="chips"></div>
+    </div>
+    <div id="rh-create" hidden></div>
+    <div id="dola-create" hidden></div>
+    <div id="vids-create" hidden></div>
+    <div id="colab-create" hidden></div>
+    <div class="create-grid">
+      <div class="col-main">
+        <div id="redo"></div>
+        <div class="sec-h"><h2 data-t="contentTitle"></h2><span class="muted small" id="create-count"></span><span class="grow"></span><div id="batch-fields"></div></div>
+        <div id="drop" class="drop" tabindex="0">
+          <div class="drop-t" id="paste-hint"></div>
+          <div class="row center wrap">
+            <button id="pick-images" type="button"></button><button id="pick-folder" type="button"></button><button id="new-product" type="button"></button><button id="import-file" type="button"></button><input id="import-file-input" type="file" accept=".json,.csv,.tsv,.txt,.html,.htm,text/html,text/csv,text/tab-separated-values,text/plain" hidden>
+          </div>
+          <input id="images-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif" multiple hidden>
+          <input id="folder-input" type="file" webkitdirectory multiple hidden>
+          <input id="one-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/heic,image/heif" hidden>
+        </div>
+        <div id="products"></div>
+      </div>
+      <aside class="col-side card" id="summary"></aside>
+    </div>
+  </section>
+
+  <!-- ===== 任务队列 ===== -->
+  <section id="tab-queue" class="tab" hidden>
+    <div class="card">
+      <div class="qbar">
+        <nav id="filters" class="filters" aria-label="任务状态筛选"></nav>
+        <span class="grow"></span>
+        <input id="search" type="text" aria-label="搜索任务">
+        <span id="qbar-actions" class="qbar-actions"></span>
+      </div>
+      <div id="queue"></div>
+      <p id="empty-queue" class="muted"></p>
+    </div>
+  </section>
+
+  <!-- ===== 账号池 ===== -->
+  <section id="tab-accounts" class="tab" hidden>
+    <div class="card bar"><span class="lbl" data-t="platform"></span><div id="acct-platforms" class="chips"></div><span class="grow"></span><button id="acct-import" type="button" class="sm" title="从账号配置文件导入（账号、登录 Cookie、密码、Gemini Key）">导入配置</button><button id="acct-export" type="button" class="sm" title="把全部账号导出成加密的配置文件，换电脑时导入">导出配置</button></div>
+    <div class="card">
+      <div class="row acct-toolbar" id="acct-toolbar"><nav id="acct-stats" class="filters" aria-label="账号状态筛选"></nav><input id="acct-search" type="search" placeholder="搜索账号" aria-label="搜索账号" autocomplete="off" spellcheck="false"><span class="grow"></span><span class="muted" id="credit-total"></span></div>
+      <p class="muted small" id="acct-help"></p>
+      <div class="table-wrap"><table id="account-table"><thead></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <!-- ===== 密码库 (KeePass) ===== -->
+  <section id="tab-vault" class="tab" hidden>
+    <div id="vault-shell"></div>
+  </section>
+
+  <!-- ===== 设置 ===== -->
+  <section id="tab-settings" class="tab" hidden>
+    <div class="settings"><div id="set-body" class="set-body"></div></div>
+  </section>
+</main>
+<dialog id="vault-dialog" closedby="any" aria-labelledby="vault-dialog-title"></dialog>
+<div id="toast" hidden></div>
+<script src="src/platforms/flow/meta.js"></script>
+<script src="src/platforms/dola/meta.js"></script>
+<script src="src/platforms/vids/meta.js"></script>
+<script src="src/platforms/registry.js"></script>
+<script src="src/flow-plan.js"></script>
+<script src="src/flow-db.js"></script>
+<script src="src/flow-log.js"></script>
+<script src="src/flow-login.js"></script>
+<script src="src/build-channel.js"></script>
+<script src="src/features.js"></script>
+<script src="src/tasks-text.js"></script>
+<script src="src/tasks-core.js"></script>
+<script src="src/tasks-draft.js"></script>
+<script src="src/keepass-import.js"></script>
+<script src="src/keepass-kdbx.js"></script>
+<script src="src/tasks-accounts.js"></script>
+<script src="src/tasks-vault.js"></script>
+<script src="src/platforms/flow/accounts.js"></script>
+<script src="src/platforms/dola/accounts.js"></script>
+<script src="src/platforms/vids/accounts.js"></script>
+<script src="src/platforms/runninghub/accounts.js"></script>
+<script src="src/platforms/colab/accounts.js"></script>
+<script src="src/platforms/gemini/accounts.js"></script>
+<script src="src/tasks-queue.js"></script>
+<script src="src/flow-omni-import.js"></script>
+<script src="src/tts-data.js"></script>
+<script src="src/platforms/flow/create.js"></script>
+<script src="src/platforms/runninghub/create.js"></script>
+<script src="src/platforms/dola/create.js"></script>
+<script src="src/platforms/vids/create.js"></script>
+<script src="src/platforms/colab/create.js"></script>
+<script src="src/tasks-create.js"></script>
+<script src="src/tasks-rh-preview.js"></script>
+<script src="src/tasks-log.js"></script>
+<script src="src/tasks-settings.js"></script>
+<script src="src/tasks-page.js"></script>
+</body></html>

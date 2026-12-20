@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>Flow 诊断报告</title>
+<style>
+body{font:15px/1.55 system-ui,"Microsoft YaHei",sans-serif;margin:0;padding:20px 28px;background:#f6f7f9;color:#1d2433}
+h1{font-size:22px;margin:0 0 4px}.sub{color:#667;margin-bottom:16px}
+.checks{display:grid;gap:8px;margin-bottom:18px}.check{background:#fff;border:1px solid #dde1e7;border-radius:8px;padding:10px 14px;display:flex;gap:12px}
+.mark{font-size:20px;width:26px}.check b{display:block}.check span{color:#556}
+table{border-collapse:collapse;background:#fff;width:100%;font-size:13px;margin-bottom:18px}th,td{border:1px solid #dde1e7;padding:5px 8px;text-align:left;vertical-align:top}th{background:#eef1f5}
+pre{background:#fff;border:1px solid #dde1e7;border-radius:8px;padding:12px;font-size:12px;white-space:pre-wrap;word-break:break-all}
+</style></head><body>
+<h1>Flow 诊断报告（不生成、不扣点数）</h1><div class="sub" id="sub">读取中…</div>
+<div class="checks" id="checks"></div>
+<h2 style="font-size:17px">各账号标签</h2><table id="tabs"></table>
+<h2 style="font-size:17px">网络响应读取（只记录接口名和字节数，↑为上传字节）</h2><div id="net"></div>
+<h2 style="font-size:17px">原始数据</h2><pre id="raw"></pre>
+<script src="src/diagnose-page.js"></script>
+</body></html>

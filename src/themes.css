@@ -1,0 +1,43 @@
+/* 外观主题（设置 → 外观）。不设 data-theme 就是默认浅色主题。
+ * 四套主题（default / studio / deep / eye）同时给控制台（tasks.css）和侧栏（sidebar.css）的全部颜色变量赋值。 */
+
+/* 暗色：参考达芬奇 / Premiere 等剪辑调色软件。全部中性灰（不带色偏，免得影响看画面颜色），
+ * 层次靠亮度区分（底 1a → 面板 23 → 悬停 2c），文字用偏灰的白，强调色用低饱和的钢蓝，只用在选中、开关、进度等小地方，大按钮是灰的。 */
+:root[data-theme=studio]{color-scheme:dark;
+  --bg:#1a1a1a;--card:#232323;--field:#1c1c1c;--soft:#272727;--soft2:#2e2e2e;--line:#2f2f2f;--line2:#3a3a3a;
+  --text:#d4d4d4;--muted:#8a8a8a;--faint:#666;--accent:#4a8fe7;--on-accent:#ffffff;--accent-soft:#2e2e2e;--accent-soft2:#383838;--accent-line:#5a5a5a;
+  --ok:#5cb87a;--ok-soft:#24302a;--warn:#d6a645;--warn-soft:#2f2a20;--warn-line:#4a3f28;--bad:#e06666;--bad-soft:#322424;--bad-line:#4d2e2e;--glass:rgba(35,35,35,.92);
+  --panel:#232323;--sub:#8a8a8a;--hover:#2c2c2c;--active:#303030;--selected:#2a2a2a;--ring:#6a6a6a;--accent-fg:#6ea6ee;--accent-soft-fg:#d4d4d4;
+  --danger:#e06666;--danger-soft:#322424;--live:#4a8fe7;--idle:#4a4a4a;--check-border:#5a5a5a;--scroll:#3a3a3a;--toast:#111;--toast-error:#7a2e2e;
+  --backdrop:rgba(0,0,0,.6);--shadow:0 12px 32px rgba(0,0,0,.55),0 2px 6px rgba(0,0,0,.35)}
+/* 暗色下的常规大按钮用灰色，保留 .pale 次级与 .danger 危险按钮各自的配色 */
+:root[data-theme=studio] button.primary:not(.pale):not(.danger),:root[data-theme=studio] .primary:not(.pale):not(.danger){background:#3a3a3a;border-color:#474747;color:#ececec}
+:root[data-theme=studio] button.primary:not(.pale):not(.danger):hover:not(:disabled),:root[data-theme=studio] .primary:not(.pale):not(.danger):hover:not(:disabled){background:#454545;border-color:#555;filter:none}
+:root[data-theme=studio] .primary.pale{background:#2e2e2e;color:#d4d4d4}
+:root[data-theme=studio] .primary.pale:hover:not(:disabled){background:#363636}
+:root[data-theme=studio] .primary.danger{background:#5a2b2b;border-color:#6a3333;color:#f0d0d0}
+:root[data-theme=studio] .primary.danger:hover:not(:disabled){background:#6b3333;border-color:#7d3d3d;filter:none}
+:root[data-theme=studio] .tabs button.on{background:#2e2e2e;color:#ececec;box-shadow:inset 0 -2px 0 var(--accent)}
+:root[data-theme=studio] .card{box-shadow:none}
+
+/* 深海：深石板蓝底 + 低饱和青绿点缀。比纯灰多一点颜色，但饱和度低，长时间看不刺眼 */
+:root[data-theme=deep]{color-scheme:dark;
+  --bg:#161c27;--card:#1d2533;--field:#18202c;--soft:#212a39;--soft2:#283243;--line:#2b3546;--line2:#384457;
+  --text:#d3dae6;--muted:#8d99ab;--faint:#677386;--accent:#3fb5a5;--on-accent:#0f1720;--accent-soft:#1f3a3c;--accent-soft2:#26494a;--accent-line:#3d7f78;
+  --ok:#5cc08a;--ok-soft:#1d3329;--warn:#e0b65a;--warn-soft:#352d1c;--warn-line:#5a4a28;--bad:#e57373;--bad-soft:#3a2328;--bad-line:#5e3239;--glass:rgba(29,37,51,.92);
+  --panel:#1d2533;--sub:#8d99ab;--hover:#252f40;--active:#1f3a3c;--selected:#222c3c;--ring:#3fb5a5;--accent-fg:#5cc6b7;--accent-soft-fg:#8fd8cd;
+  --danger:#e57373;--danger-soft:#3a2328;--live:#3fb5a5;--idle:#4a5568;--check-border:#5b6779;--scroll:#384457;--toast:#0f141c;--toast-error:#7a2e35;
+  --backdrop:rgba(5,10,18,.6);--shadow:0 12px 32px rgba(0,0,0,.5),0 2px 6px rgba(0,0,0,.3)}
+
+/* 护眼：米黄纸色 + 墨绿，降低亮度和蓝光，长时间看不累 */
+:root[data-theme=eye]{color-scheme:light;
+  --bg:#ebe3cd;--card:#f6f0e0;--field:#faf6ea;--soft:#f0e9d6;--soft2:#e6dcc3;--line:#d8cbaa;--line2:#c6b690;
+  --text:#3b352b;--muted:#736853;--faint:#9a8e76;--accent:#3d7a5a;--on-accent:#ffffff;--accent-soft:#dde7d3;--accent-soft2:#c5d8bb;--accent-line:#8db39a;
+  --ok:#3d7a5a;--ok-soft:#dde7d3;--warn:#946512;--warn-soft:#f1e1bd;--warn-line:#d8bd85;--bad:#ad4437;--bad-soft:#f0d8cd;--bad-line:#ddb0a3;--glass:rgba(246,240,224,.92);
+  --panel:#f6f0e0;--sub:#736853;--hover:#ede5d0;--active:#dde7d3;--selected:#e9e6d2;--ring:#7fae92;--accent-fg:#3d7a5a;--accent-soft-fg:#2f654a;
+  --danger:#ad4437;--danger-soft:#f0d8cd;--live:#5c9a78;--idle:#c6b690;--check-border:#a99a78;--scroll:#c6b690;--toast:#3b352b;--toast-error:#8e3a2f;
+  --backdrop:rgba(40,32,20,.35);--shadow:0 12px 32px rgba(60,48,24,.16),0 2px 6px rgba(60,48,24,.06)}
+
+/* 主题下统一：滚动条、选中文字 */
+:root[data-theme] ::selection{background:color-mix(in srgb,var(--accent) 35%,transparent)}
+:root[data-theme] *{scrollbar-color:var(--line2,var(--scroll)) transparent}

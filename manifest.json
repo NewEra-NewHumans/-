@@ -1,0 +1,122 @@
+{
+  "manifest_version": 2,
+  "name": "火狐多账户管理",
+  "version": "1.6.9.3",
+  "description": "轻量 Firefox 多账号容器与网页管理，支持分组、多选、批量打开和按账号显示顶部标签。",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-multi-account-manager-rebuild@local.dev",
+      "strict_min_version": "153.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  },
+  "permissions": [
+    "clipboardWrite",
+    "contextualIdentities",
+    "cookies",
+    "tabs",
+    "tabHide",
+    "theme",
+    "management",
+    "storage",
+    "downloads",
+    "downloads.open",
+    "sessions",
+    "webNavigation",
+    "webRequest",
+    "webRequestBlocking",
+    "https://*.google.com/*",
+    "https://*.google/*",
+    "https://*.runninghub.ai/*",
+    "https://labs.google/*",
+    "https://*.labs.google/*",
+    "https://flow.google.com/*",
+    "https://accounts.google.com/*",
+    "https://gds.google.com/*",
+    "https://*.googleapis.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://flow-content.google/*",
+    "https://www.runninghub.ai/*",
+    "https://runninghub.ai/*",
+    "https://www.dola.com/*",
+    "https://*.dola.com/*",
+    "https://*.bytevcloudapi.com/*",
+    "https://*.vodupload.com/*",
+    "https://*.ibs.tiktokcdf.com/*",
+    "https://*.tiktokcdn.com/*",
+    "https://*.byteimg.com/*",
+    "https://colab.research.google.com/*",
+    "https://*.trycloudflare.com/*",
+    "https://*.workers.dev/*",
+    "https://*/*",
+    "http://127.0.0.1:19773/*",
+    "http://127.0.0.1:19774/*",
+    "http://127.0.0.1:19783/*",
+    "http://127.0.0.1:19784/*"
+  ],
+  "background": {
+    "scripts": [
+      "src/boot-guard.js",
+      "src/build-channel.js",
+      "src/features.js",
+      "src/model.js",
+      "src/visibility.js",
+      "src/engine.js",
+      "src/flow-diagnose.js",
+      "src/platforms/flow/meta.js",
+      "src/platforms/dola/meta.js",
+      "src/platforms/vids/meta.js",
+      "src/platforms/registry.js",
+      "src/flow-plan.js",
+      "src/flow-db.js",
+      "src/flow-log.js",
+      "src/flow-runner.js",
+      "src/flow-login.js",
+      "src/keepass-import.js",
+      "src/keepass-kdbx.js",
+      "src/keepass-vault.js",
+      "src/vault.js",
+      "src/flow-tasks.js",
+      "src/rh-keys.js",
+      "src/tts-data.js",
+      "src/gemini-keys.js",
+      "src/rh-skill.js",
+      "src/rh-web.js",
+      "src/rh-tasks.js",
+      "src/dola-web.js",
+      "src/video-transcode.js",
+      "src/dola-tasks.js",
+      "src/vids-runner.js",
+      "src/vids-tasks.js",
+      "src/colab-workflow.js",
+      "src/colab-tasks.js",
+      "src/firefox-theme.js",
+      "src/backup.js",
+      "src/gdrive-upload.js",
+      "src/mcp-bridge.js",
+      "src/long-tasks.js",
+      "src/ai-control.js",
+      "src/background.js"
+    ],
+    "persistent": true
+  },
+  "sidebar_action": {
+    "default_title": "火狐多账户管理",
+    "default_panel": "sidebar.html",
+    "default_icon": "icons/icon48.png"
+  },
+  "browser_action": {
+    "default_title": "打开火狐多账户管理侧栏",
+    "default_icon": "icons/icon48.png"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "96": "icons/icon96.png"
+  },
+  "content_security_policy": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+}

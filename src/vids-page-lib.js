@@ -1,0 +1,533 @@
+/* Google Vids 页面助手：注入到 docs.google.com/videos 标签里，vids-submit.js 按 phase 调用。
+ * 选择器与文案匹配全部集中在本文件：Vids 界面改版/真机实测后只改这里。
+ * 策略：文案多语言匹配（英文为主，兼中文）+ aria-label + role，可见性过滤，waitFor 轮询。
+ * Content-script 沙箱：交给页面代码的对象在页面 compartment 创建（window.wrappedJSObject）。 */
+(() => {
+  'use strict';
+  const LIB_VERSION = 1;
+  if (window.__bamVidsLib && (window.__bamVidsLib.version || 0) >= LIB_VERSION) return;
+  const W = window.wrappedJSObject || window;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const q = (s, root = document) => { try { return root.querySelector(s); } catch (_) { return null; } };
+  const qa = (s, root = document) => { try { return [...root.querySelectorAll(s)]; } catch (_) { return []; } };
+  const clean = s => String(s || '').replace(/\s+/g, ' ').trim();
+  const visible = el => {
+    if (!el || !el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity || 1) > 0;
+  };
+  async function waitFor(fn, ms, step = 300) {
+    const end = Date.now() + ms;
+    for (;;) {
+      let v = null;
+      try { v = fn(); } catch (_) {}
+      if (v) return v;
+      if (Date.now() > end) return null;
+      await sleep(step);
+    }
+  }
+  // 元素文案：aria-label 优先（Google Docs 系界面图标按钮靠它），再拼可见文字与 title。
+  const label = el => clean(`${el.getAttribute?.('aria-label') || ''} ${el.textContent || ''} ${el.getAttribute?.('title') || ''}`);
+  const shortLabel = el => clean(el.getAttribute?.('aria-label') || el.textContent || el.getAttribute?.('title') || '');
+
+  // ---- 文案表（唯一维护点）----
+  const TEXT = {
+    createAiVideos: [/^create ai videos?$/i, /create ai videos?/i, /^创建 ?AI ?视频/, /AI ?生成视频/],
+    aiVideo: [/^ai video$/i, /^ai 视频$/, /ai video/i],
+    modeCreate: [/^create$/i, /^创建$/, /^文生视频$/, /^text to video$/i],
+    modeAnimate: [/^animate$/i, /^图生视频$/, /^image to video$/i, /animate/i],
+    generate: [/^generate$/i, /^生成$/, /^generate video$/i, /generate/i],
+    insert: [/^insert$/i, /^插入$/, /insert (into|to) (scene|video|vid)/i, /insert/i],
+    addImage: [/add image/i, /upload image/i, /^ingredients?$/i, /add ingredient/i, /添加图片/, /上传图片/, /参考图/, /^upload$/i, /上传/],
+    portrait: [/^portrait$/i, /竖屏/, /9\s*[:：]\s*16/],
+    landscape: [/^landscape$/i, /横屏/, /16\s*[:：]\s*9/],
+    square: [/^square$/i, /方形/, /1\s*[:：]\s*1/],
+    omni: [/omni/i],
+    fileMenu: [/^file$/i, /^文件$/],
+    download: [/^download$/i, /^下载$/, /download/i],
+    mp4: [/mp4/i],
+    shareExport: [/^share$/i, /^export$/i, /^分享$/, /^导出$/],
+    dismiss: [/^got it$/i, /^ok,? got it$/i, /^dismiss$/i, /^close$/i, /^我知道了$/, /^关闭$/, /^知道了$/, /^not now$/i, /^稍后$/, /^skip$/i, /^跳过$/],
+    next: [/^next$/i, /^下一步$/, /^continue$/i, /^继续$/, /^start$/i, /^开始$/, /^create$/i],
+    quota: [/quota|generation limit|limit reached|out of (credits|generations)|no (more )?(generations|credits) (left|remaining)|monthly limit|额度(已|不)|已达.*上限|生成次数.*用完|本月.*已用完/i],
+    blocked: [/content policy|policy violation|blocked|safety (filter|guideline)|can'?t generate|couldn'?t generate|审核|违规|无法生成|不能生成|被拦截/i],
+    failed: [/generation failed|failed to generate|something went wrong|an error occurred|生成失败|出错了|请重试|try again/i],
+    generating: [/generating|creating your video|生成中|正在生成|请稍候|working on it/i],
+    login: [/sign in|登录|登入/i]
+  };
+
+  const CLICKABLE = 'button, [role="button"], [role="menuitem"], [role="tab"], [role="option"], [role="radio"], a[href], input[type="button"], input[type="submit"], [aria-label]';
+  function clickables(root = document) {
+    const seen = new Set(), out = [];
+    for (const el of qa(CLICKABLE, root)) {
+      if (seen.has(el) || !visible(el)) continue;
+      seen.add(el);
+      const t = shortLabel(el);
+      if (!t || t.length > 80) continue;
+      out.push(el);
+    }
+    return out;
+  }
+  const disabled = el => !!el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.classList?.contains('disabled');
+  // 按文案找可点击元素：精确相等 > 开头匹配 > 包含；同分取文案最短的（避免点到大容器）。
+  function findByText(patterns, { root = document, exclude = null, enabledOnly = false } = {}) {
+    let best = null, bestScore = -1;
+    for (const el of clickables(root)) {
+      if (exclude && exclude(el)) continue;
+      if (enabledOnly && disabled(el)) continue;
+      const t = shortLabel(el), full = label(el);
+      let score = -1;
+      for (const re of patterns) {
+        if (re.test(t)) score = Math.max(score, t.length <= 24 ? 3 : 2);
+        else if (re.test(full)) score = Math.max(score, 1);
+      }
+      if (score < 0) continue;
+      const rank = score * 1000 - Math.min(t.length, 200);
+      if (rank > bestScore) { bestScore = rank; best = el; }
+    }
+    return best;
+  }
+  function fire(el, type) {
+    const ev = typeof cloneInto === 'function' && W.Event
+      ? new W.Event(type, cloneInto({ bubbles: true, cancelable: true }, W))
+      : new Event(type, { bubbles: true, cancelable: true });
+    el.dispatchEvent(ev);
+  }
+  function mouseSeq(el, types) {
+    const r = el.getBoundingClientRect();
+    const init = { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, view: window };
+    for (const t of types) {
+      try { el.dispatchEvent(new MouseEvent(t, init)); } catch (_) {}
+    }
+  }
+  async function clickEl(el) {
+    if (!el) return false;
+    try { el.scrollIntoView({ block: 'center' }); } catch (_) {}
+    mouseSeq(el, ['pointerdown', 'mousedown']);
+    try { el.click(); } catch (_) { mouseSeq(el, ['pointerup', 'mouseup', 'click']); }
+    mouseSeq(el, ['pointerup', 'mouseup']);
+    await sleep(350);
+    return true;
+  }
+  const escapeKey = () => {
+    const t = document.activeElement || document.body;
+    t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+  };
+
+  function buttonTexts(limit = 60) {
+    const out = [], seen = new Set();
+    for (const el of clickables()) {
+      const t = shortLabel(el);
+      if (t && !seen.has(t)) { seen.add(t); out.push(t.slice(0, 60)); }
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+  function diagnose() {
+    return {
+      url: location.href,
+      title: document.title || '',
+      buttons: buttonTexts(60),
+      inputs: qa('input, textarea, [contenteditable="true"], [role="textbox"], [role="slider"]').filter(visible).slice(0, 20)
+        .map(el => `${el.localName}${el.type ? ':' + el.type : ''} ${clean(el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').slice(0, 40)}`)
+    };
+  }
+  function pageKind() {
+    const u = location.href;
+    if (/accounts\.google\.com|ServiceLogin/.test(u)) return 'login';
+    if (/docs\.google\.com\/videos\/d\/[^/]+\/edit/.test(u)) return 'editor';
+    if (/docs\.google\.com\/videos\/(create|u\/\d+\/create)/.test(u)) return 'create';
+    if (/docs\.google\.com\/videos/.test(u)) return 'home';
+    return 'other';
+  }
+  function probe() {
+    return { ok: true, url: location.href, kind: pageKind(), buttons: buttonTexts(60) };
+  }
+
+  // 关掉挡路的弹窗/提示（只点明确的「知道了/关闭/跳过」，不碰生成相关按钮）。
+  async function dismissDialogs() {
+    const steps = [];
+    for (let i = 0; i < 4; i++) {
+      const dlg = qa('[role="dialog"], [role="alertdialog"]').filter(visible)[0];
+      const btn = findByText(TEXT.dismiss, { root: dlg || document });
+      if (!btn) break;
+      steps.push('关弹窗：' + shortLabel(btn).slice(0, 30));
+      await clickEl(btn);
+      await sleep(500);
+    }
+    return steps;
+  }
+
+  const promptBox = () => {
+    const cands = qa('textarea, [contenteditable="true"], [role="textbox"]').filter(visible)
+      .filter(el => !/search|搜索|title|标题|name|名称/i.test(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`));
+    if (!cands.length) return null;
+    const scored = cands.map(el => {
+      const hint = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`;
+      const r = el.getBoundingClientRect();
+      let s = r.width * r.height / 10000;
+      if (/describe|prompt|提示|描述|生成词|video|视频/i.test(hint)) s += 1000;
+      return { el, s };
+    }).sort((a, b) => b.s - a.s);
+    return scored[0].el;
+  };
+  async function setPrompt(text) {
+    const box = await waitFor(promptBox, 20000, 400);
+    if (!box) return { ok: false, error: '找不到提示词输入框' };
+    box.focus();
+    await sleep(200);
+    // 先全选清掉旧内容，再用 insertText 写入（Docs 系编辑器认这个），不行再退到 value 赋值。
+    try { document.execCommand('selectAll', false, null); } catch (_) {}
+    let done = false;
+    try { done = document.execCommand('insertText', false, text); } catch (_) {}
+    if (!done) {
+      if ('value' in box) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+          || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(box, text); else box.value = text;
+      } else {
+        box.textContent = text;
+      }
+      fire(box, 'input'); fire(box, 'change');
+    }
+    await sleep(400);
+    const got = clean('value' in box ? box.value : box.textContent);
+    const head = clean(text).slice(0, 24);
+    if (head && !got.includes(head)) return { ok: false, error: '提示词没有写进输入框（页面可能改版）' };
+    return { ok: true };
+  }
+
+  function pageFile(img) {
+    const bin = atob(img.base64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new W.File(cloneInto([bytes], W), img.name || 'image.png', cloneInto({ type: img.type || 'image/png' }, W));
+  }
+  function setInputFiles(input, imgs) {
+    const dt = new W.DataTransfer();
+    for (const img of imgs) dt.items.add(pageFile(img));
+    input.files = dt.files;
+    fire(input, 'input'); fire(input, 'change');
+  }
+  const imgSrcs = () => new Set(qa('img').filter(visible).map(i => i.getAttribute('src') || '').filter(Boolean));
+  // 上传图片：接住页面自己创建的 file input（照 Flow 的做法），没有就用现成的 input，
+  // 再没有就往面板上派发拖放事件。逐张上传（Animate 只用第一张，Create 参考图最多 7 张）。
+  async function uploadImages(imgs) {
+    const steps = [];
+    let uploaded = 0;
+    for (const img of imgs) {
+      const before = imgSrcs();
+      let handed = false;
+      const existing = qa('input[type="file"]').filter(el => !el.disabled)[0];
+      const trigger = findByText(TEXT.addImage, { enabledOnly: true });
+      if (trigger) {
+        let caught = null;
+        const proto = W.HTMLInputElement.prototype, origClick = proto.click, origPicker = proto.showPicker;
+        proto.click = exportFunction(function () { if (this.type === 'file') { caught = this; return undefined; } return origClick.call(this); }, W);
+        if (origPicker) proto.showPicker = exportFunction(function () { if (this.type === 'file') { caught = this; return undefined; } return origPicker.call(this); }, W);
+        try {
+          await clickEl(trigger);
+          await waitFor(() => caught, 4000, 150);
+        } finally {
+          proto.click = origClick;
+          if (origPicker) proto.showPicker = origPicker;
+        }
+        if (caught) { setInputFiles(caught, [img]); handed = true; steps.push(`已把图片「${img.name}」交给上传框`); }
+      }
+      if (!handed && existing) { setInputFiles(existing, [img]); handed = true; steps.push(`已把图片「${img.name}」填入文件框`); }
+      if (!handed) {
+        // 拖放兜底：往提示词面板/拖放区派发 dragenter/dragover/drop
+        const zone = promptBox()?.closest('div') || document.body;
+        const dt = new W.DataTransfer();
+        dt.items.add(pageFile(img));
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          const ev = new W.DragEvent(type, cloneInto({ bubbles: true, cancelable: true }, W));
+          try { Object.defineProperty(ev, 'dataTransfer', { value: dt }); } catch (_) {}
+          zone.dispatchEvent(ev);
+          await sleep(200);
+        }
+        handed = true;
+        steps.push(`已用拖放方式放入图片「${img.name}」`);
+      }
+      // 核对：页面上出现新缩略图或文件名，才算传上去了
+      const stem = clean(String(img.name || '').replace(/\.[^.]+$/, ''));
+      const seen = await waitFor(() => {
+        for (const src of imgSrcs()) if (!before.has(src)) return true;
+        return stem && clean(document.body?.innerText || '').includes(stem) ? true : null;
+      }, 20000, 500);
+      if (!seen) return { ok: false, uploaded, steps, error: `图片「${img.name}」交给了页面，但没看到它出现在编辑器里（上传可能失败）` };
+      uploaded++;
+      await sleep(600);
+    }
+    return { ok: true, uploaded, steps };
+  }
+
+  // Omni 胶囊面板：比例/时长/分辨率。先看胶囊文案，已对的就不动；改完读回核对，
+  // 核对不上就报错（绝不带着错参数点生成）。
+  function omniCapsule() {
+    return findByText(TEXT.omni, { enabledOnly: false });
+  }
+  function capsuleText() {
+    const c = omniCapsule();
+    return c ? label(c) : '';
+  }
+  function panelRoot() {
+    // 打开的菜单/弹层优先；没有就用整个文档（选项可能直接铺在侧边栏里）
+    const pops = qa('[role="menu"], [role="dialog"], [role="listbox"]').filter(visible);
+    return pops[pops.length - 1] || document;
+  }
+  async function pickOption(patterns, what) {
+    const el = await waitFor(() => findByText(patterns, { root: panelRoot() }) || findByText(patterns), 4000, 300);
+    if (!el) return { ok: false, error: `设置面板里找不到「${what}」选项` };
+    const already = el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
+      || /\b(selected|checked|active)\b/i.test(el.className || '');
+    if (!already) await clickEl(el);
+    await sleep(400);
+    return { ok: true, already };
+  }
+  function sliderEl() {
+    return qa('input[type="range"], [role="slider"]').filter(visible)[0] || null;
+  }
+  function readDurationSec() {
+    const s = sliderEl();
+    if (s) {
+      const vt = clean(s.getAttribute('aria-valuetext') || '');
+      const m = vt.match(/(\d+)\s*(?:秒|s\b|sec)/i);
+      if (m) return Number(m[1]);
+      const now = Number(s.getAttribute('aria-valuenow'));
+      if (Number.isFinite(now) && now >= 3 && now <= 15) return now;
+      if (s.type === 'range') {
+        const v = Number(s.value), min = Number(s.min) || 0, max = Number(s.max) || 0;
+        if (min >= 1 && max <= 20 && v >= min && v <= max) return v; // 滑杆本身就是秒数
+      }
+    }
+    const txt = clean(panelRoot().innerText || document.body?.innerText || '');
+    const m = txt.match(/(?:duration|时长|長さ)\D{0,12}(\d+)\s*(?:秒|s\b|sec)/i) || capsuleText().match(/(\d+)\s*(?:秒|s\b)/i);
+    return m ? Number(m[1]) : null;
+  }
+  async function setDuration(sec) {
+    if (readDurationSec() === sec) return { ok: true, already: true };
+    const s = sliderEl();
+    if (!s) {
+      // 没有滑杆时可能是一排秒数按钮
+      const btn = findByText([new RegExp(`^${sec}\\s*(秒|s|sec)?$`, 'i')]);
+      if (btn) { await clickEl(btn); await sleep(400); if (readDurationSec() === sec) return { ok: true }; }
+      return { ok: false, error: `找不到时长滑杆，无法确认时长是 ${sec} 秒` };
+    }
+    const setVal = v => {
+      if (s.type === 'range') {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(s, String(v)); else s.value = String(v);
+      } else {
+        s.setAttribute('aria-valuenow', String(v));
+      }
+      fire(s, 'input'); fire(s, 'change');
+    };
+    // 方式一：直接设值（滑杆值可能是秒数，也可能是档位序号，逐档试并读回）
+    const min = Number(s.min ?? s.getAttribute('aria-valuemin')) || 0;
+    const max = Number(s.max ?? s.getAttribute('aria-valuemax')) || 15;
+    const step = Math.max(1, Number(s.step) || 1);
+    const tries = [...new Set([sec, ...Array.from({ length: Math.floor((max - min) / step) + 1 }, (_, i) => min + i * step)])];
+    for (const v of tries.slice(0, 24)) {
+      if (v < min || v > max) continue;
+      setVal(v);
+      await sleep(300);
+      if (readDurationSec() === sec) return { ok: true };
+    }
+    // 方式二：聚焦后键盘方向键逐格调
+    try {
+      s.focus();
+      for (let i = 0; i < 20; i++) {
+        const cur = readDurationSec();
+        if (cur === sec) return { ok: true };
+        const key = cur == null || cur < sec ? 'ArrowRight' : 'ArrowLeft';
+        s.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true }));
+        await sleep(250);
+      }
+      if (readDurationSec() === sec) return { ok: true };
+    } catch (_) {}
+    // 方式三：按比例点滑杆轨道
+    try {
+      const r = s.getBoundingClientRect();
+      const ratio = max > min ? (sec - min) / (max - min) : 0.5;
+      const init = { bubbles: true, cancelable: true, clientX: r.left + r.width * Math.max(0, Math.min(1, ratio)), clientY: r.top + r.height / 2, view: window };
+      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) s.dispatchEvent(new MouseEvent(t, init));
+      await sleep(400);
+      if (readDurationSec() === sec) return { ok: true };
+    } catch (_) {}
+    return { ok: false, error: `时长没调到 ${sec} 秒（页面显示 ${readDurationSec() ?? '未知'} 秒），已停止，避免用错时长生成` };
+  }
+  async function setOmniSettings({ aspect, durationSec, resolution }) {
+    const steps = [];
+    const cap = capsuleText();
+    const aspectOk = cap.includes(aspect);
+    const resOk = cap.toLowerCase().includes(String(resolution).toLowerCase());
+    const durM = cap.match(/(\d+)\s*(?:秒|s\b)/i);
+    const durOk = durM && Number(durM[1]) === durationSec;
+    if (aspectOk && resOk && durOk) return { ok: true, steps: ['Omni 参数已是目标值：' + cap.slice(0, 60)] };
+    const capsule = omniCapsule();
+    if (capsule) { await clickEl(capsule); await sleep(700); steps.push('打开 Omni 设置面板'); }
+    try {
+      if (!aspectOk) {
+        const r = await pickOption(aspect === '16:9' ? TEXT.landscape : TEXT.portrait, aspect);
+        if (!r.ok) return { ok: false, steps, error: r.error };
+        steps.push(`比例设为 ${aspect}`);
+      }
+      if (!resOk) {
+        const r = await pickOption([new RegExp(`^${resolution}$`, 'i'), new RegExp(resolution, 'i')], resolution);
+        if (!r.ok) return { ok: false, steps, error: r.error };
+        steps.push(`分辨率设为 ${resolution}`);
+      }
+      const d = await setDuration(durationSec);
+      if (!d.ok) return { ok: false, steps, error: d.error };
+      steps.push(`时长设为 ${durationSec} 秒（已读回核对）`);
+      return { ok: true, steps };
+    } finally {
+      escapeKey();
+      await sleep(400);
+      const c2 = omniCapsule();
+      if (c2 && sliderEl()) { await clickEl(c2); await sleep(400); } // 面板还开着就点胶囊收起
+    }
+  }
+
+  // 准备阶段：关弹窗 → 选画布方向 → 进 AI 面板 → 选模式 → 传图 → 写提示词 → 设 Omni 参数。
+  async function prepare(o) {
+    const steps = [];
+    const mode = o.mode === 'animate' ? 'animate' : 'create';
+    steps.push(...await dismissDialogs());
+    if (pageKind() === 'login') return { ok: false, code: 'login', error: '这个账号在 Vids 是未登录状态', steps };
+    // 新建文档先选画布方向（竖屏/横屏），再点 Create AI videos
+    const dirBtn = findByText(o.aspect === '16:9' ? TEXT.landscape : TEXT.portrait);
+    const createBtn0 = findByText(TEXT.createAiVideos);
+    if (dirBtn && createBtn0) {
+      await clickEl(dirBtn);
+      steps.push(`画布方向：${o.aspect === '16:9' ? '横屏' : '竖屏'}`);
+      await sleep(500);
+    }
+    if (!promptBox()) {
+      const entry = findByText(TEXT.createAiVideos) || findByText(TEXT.aiVideo);
+      if (entry) {
+        await clickEl(entry);
+        steps.push('进入 AI 视频面板：' + shortLabel(entry).slice(0, 30));
+        await sleep(800);
+      }
+    }
+    steps.push(...await dismissDialogs());
+    // 选模式页签（Create / Animate）；已经在目标模式时页签可能没有或已选中
+    const modeBtn = findByText(mode === 'animate' ? TEXT.modeAnimate : TEXT.modeCreate,
+      { exclude: el => TEXT.createAiVideos.some(re => re.test(shortLabel(el))) });
+    if (modeBtn && modeBtn.getAttribute('aria-selected') !== 'true') {
+      await clickEl(modeBtn);
+      steps.push(`模式：${mode === 'animate' ? '图生视频 Animate' : '文生视频 Create'}`);
+      await sleep(700);
+    }
+    const box = await waitFor(promptBox, 30000, 500);
+    if (!box) return { ok: false, error: '等了 30 秒还没看到 Vids 的提示词输入框（页面可能改版或账号没有 AI 功能）', steps };
+    // 图生先传图（Animate 只用第一张），文生参考图最多 7 张
+    const imgs = Array.isArray(o.images) ? o.images.filter(x => x && x.base64) : [];
+    if (imgs.length) {
+      const use = mode === 'animate' ? imgs.slice(0, 1) : imgs.slice(0, 7);
+      const up = await uploadImages(use);
+      steps.push(...(up.steps || []));
+      if (!up.ok) return { ok: false, error: up.error, steps };
+    } else if (mode === 'animate') {
+      return { ok: false, error: '图生视频没有图片可传', steps };
+    }
+    const p = await setPrompt(o.prompt || '');
+    if (!p.ok) return { ok: false, error: p.error, steps };
+    steps.push('提示词已写入');
+    const omni = await setOmniSettings({ aspect: o.aspect || '9:16', durationSec: o.durationSec || 8, resolution: o.resolution || '720p' });
+    steps.push(...(omni.steps || []));
+    if (!omni.ok) return { ok: false, error: omni.error, steps };
+    const gen = generateButton();
+    if (!gen) return { ok: false, error: '找不到 Generate 生成按钮', steps };
+    if (disabled(gen)) return { ok: false, error: 'Generate 按钮是灰的（提示词或图片可能没被页面接受）', steps };
+    return { ok: true, steps, mode };
+  }
+
+  function generateButton() {
+    return findByText(TEXT.generate);
+  }
+  // 只点一次。点之前再确认按钮可用；返回后由后台轮询 status，绝不在这里重试。
+  async function clickGenerate() {
+    const gen = generateButton();
+    if (!gen) return { ok: false, error: '找不到 Generate 生成按钮' };
+    if (disabled(gen)) return { ok: false, error: 'Generate 按钮是灰的，没有点' };
+    await clickEl(gen);
+    await sleep(800);
+    return { ok: true, clicked: true };
+  }
+
+  function alertText() {
+    return qa('[role="alert"], [role="status"], [role="dialog"], [role="alertdialog"]').filter(visible)
+      .map(el => clean(el.innerText || el.textContent)).filter(Boolean).join(' | ').slice(0, 600);
+  }
+  function genStatus() {
+    const kind = pageKind();
+    if (kind === 'login') return { state: 'login', detail: '页面跳到了 Google 登录' };
+    const alerts = alertText();
+    const body = clean(document.body?.innerText || '');
+    if (TEXT.quota.test(alerts) || TEXT.quota.test(body)) return { state: 'quota', detail: (alerts || body).slice(0, 200) };
+    const insert = findByText(TEXT.insert, { enabledOnly: true });
+    if (insert) return { state: 'ready', detail: '片段已生成，可以 Insert' };
+    if (TEXT.blocked.test(alerts)) return { state: 'blocked', detail: alerts.slice(0, 200) };
+    if (TEXT.failed.test(alerts)) return { state: 'failed', detail: alerts.slice(0, 200) };
+    const prog = qa('[role="progressbar"]').filter(visible)[0];
+    if (prog || TEXT.generating.test(alerts) || TEXT.generating.test(body.slice(0, 4000))) {
+      return { state: 'generating', detail: alerts.slice(0, 120) };
+    }
+    const gen = generateButton();
+    if (gen && disabled(gen)) return { state: 'generating', detail: 'Generate 按钮变灰，生成中' };
+    return { state: 'unknown', detail: alerts.slice(0, 120) };
+  }
+
+  async function clickInsert() {
+    const btn = await waitFor(() => findByText(TEXT.insert, { enabledOnly: true }), 15000, 400);
+    if (!btn) return { ok: false, error: '找不到 Insert 插入按钮（片段可能还没生成好）' };
+    await clickEl(btn);
+    // 插入后 Insert 按钮消失或场景里出现视频元素
+    const done = await waitFor(() => !findByText(TEXT.insert, { enabledOnly: true }) || qa('video').filter(visible).length > 0, 15000, 500);
+    if (!done) return { ok: false, error: '点了 Insert，但没确认片段已插入场景' };
+    await sleep(1000);
+    return { ok: true };
+  }
+
+  // 导出整文档 MP4：File 菜单 → Download → MP4（子菜单悬停展开）；不行再试 Share/Export。
+  async function exportMp4() {
+    const steps = [];
+    const tryMenuPath = async (topPatterns, topName) => {
+      const top = findByText(topPatterns);
+      if (!top) return { ok: false, error: `找不到「${topName}」菜单` };
+      await clickEl(top);
+      steps.push(`打开 ${topName} 菜单`);
+      await sleep(700);
+      let dl = await waitFor(() => findByText(TEXT.download, { root: panelRoot() }) || findByText(TEXT.download), 5000, 300);
+      if (!dl) { escapeKey(); return { ok: false, error: `${topName} 菜单里没有 Download/下载`, menu: buttonTexts(40) }; }
+      // 子菜单靠悬停展开：先悬停，再找 MP4；找不到再点 Download 本身
+      mouseSeq(dl, ['pointerover', 'mouseover', 'mouseenter']);
+      await sleep(800);
+      let mp4 = findByText(TEXT.mp4, { root: panelRoot() }) || findByText(TEXT.mp4);
+      if (!mp4) {
+        await clickEl(dl);
+        steps.push('点 Download 展开子菜单');
+        mp4 = await waitFor(() => findByText(TEXT.mp4, { root: panelRoot() }) || findByText(TEXT.mp4), 5000, 300);
+      }
+      if (!mp4) { escapeKey(); return { ok: false, error: 'Download 子菜单里没有 MP4 选项', menu: buttonTexts(40) }; }
+      await clickEl(mp4);
+      steps.push('已点 MP4 导出：' + shortLabel(mp4).slice(0, 40));
+      return { ok: true, steps };
+    };
+    const r1 = await tryMenuPath(TEXT.fileMenu, 'File/文件');
+    if (r1.ok) return r1;
+    const r2 = await tryMenuPath(TEXT.shareExport, 'Share/Export');
+    if (r2.ok) return r2;
+    return { ok: false, steps, error: `导出菜单没走通（${r1.error}；${r2.error}）`, menu: r2.menu || r1.menu || buttonTexts(40) };
+  }
+
+  window.__bamVidsLib = {
+    version: LIB_VERSION,
+    probe, diagnose, prepare, clickGenerate, genStatus, clickInsert, exportMp4,
+    dismissDialogs, buttonTexts
+  };
+})();

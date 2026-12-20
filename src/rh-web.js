@@ -1,0 +1,327 @@
+/* Same-origin RunningHub transport. Auth stays in its Firefox container page.
+ * No consumer API key, cookie export, key reset or automatic create retry. */
+(root => {
+  'use strict';
+  const APP = '2121527037570850817';
+  const IMAGE_NODES = ['150', '164', '241', '242', '243', '244', '253', '254', '255'];
+  const URL_APP = `https://www.runninghub.ai/zh-cn/ai-detail/${APP}`;
+  // 各功能对应的 RunningHub 应用（节点以应用页面的 inputNodes 为准，2026-11-17 实查并支持 /api/webapp/detail 动态自适应）
+  const APPS = { multi: APP, mv: '2121528882910674946', inf: '2121529985767948290' };
+  const appOf = module => APPS[module] || '';
+  // Inf数字人（2121529985767948290）：180 图片 / 6 音频 / 114 生成词
+  function infInputs(image, audio, prompt) {
+    const field = (nodeId, nodeName, fieldName, fieldValue, description) => ({ nodeId, nodeName, fieldName, fieldValue, description });
+    return [field('180', 'LoadImage', 'image', image || '', '图片'),
+      field('6', 'LoadAudio', 'audio', audio || '', '音频'),
+      field('114', 'WanVideoTextEncode', 'positive_prompt', prompt || '', '生成词')];
+  }
+  // H3多参考（2121527037570850817）：150/164/241..244/253..255 图片1~9 / 247 生成词(JjkText.text) / 115 比例与分辨率 / 132 时长
+  function inputs(d, uploaded, prompt) {
+    const field = (nodeId, nodeName, fieldName, fieldValue, description) => ({ nodeId, nodeName, fieldName, fieldValue, description });
+    return [field('247', 'JjkText', 'text', prompt, '生成词'),
+      ...IMAGE_NODES.map((id, i) => field(id, 'LoadImage', 'image', uploaded[i] || '', `图片${i + 1}`)),
+      field('115', 'ResolutionSelector', 'megapixels', Number(d.res), '分辨率'),
+      field('132', 'PrimitiveFloat', 'value', Number(d.duration), '时长'),
+      field('115', 'ResolutionSelector', 'aspect_ratio', ASPECT_LABEL[d.aspect] || ASPECT_LABEL['9:16'], '比例')];
+  }
+  // 动态节点自适应：若上游应用作者重新保存工作流导致 nodeId 或节点类名变更，按实时 /api/webapp/detail 的 inputNodes 自动对齐
+  function adaptInputs(module, staticInputs, liveNodes, vals) {
+    if (!Array.isArray(liveNodes) || !liveNodes.length || !vals) return staticInputs;
+    const uploaded = vals.uploaded || [];
+    const aspectStr = ASPECT_LABEL[vals.aspect] || ASPECT_LABEL['9:16'];
+    const imgNodes = liveNodes.filter(n => n && (n.fieldType === 'IMAGE' || n.nodeName === 'LoadImage' || n.fieldName === 'image'));
+    let imgCursor = 0;
+    const mapped = [];
+    for (const n of liveNodes) {
+      if (!n || !n.nodeId || !n.fieldName) continue;
+      const desc = String(n.description || n.descriptionCn || '').trim();
+      let val = undefined;
+      if (n.fieldType === 'IMAGE' || n.nodeName === 'LoadImage' || n.fieldName === 'image') {
+        const mSlot = desc.match(/(?:图片|图|image|pic|slot|ref)[_\s#-]*(\d+)|^(\d+)$/i);
+        const slot = mSlot ? Math.max(0, Number(mSlot[1] || mSlot[2]) - 1) : imgCursor;
+        imgCursor++;
+        val = uploaded[slot] || '';
+      } else if (n.fieldType === 'AUDIO' || n.nodeName === 'LoadAudio' || n.fieldName === 'audio') {
+        val = vals.audio || '';
+      } else if (n.fieldName === 'aspect_ratio' || /比例|aspect/i.test(desc)) {
+        val = aspectStr;
+      } else if (n.fieldName === 'megapixels' || /分辨率|megapixel/i.test(desc)) {
+        val = Number(vals.res);
+      } else if (n.fieldName === 'start_index' || /起点|起始|start/i.test(desc)) {
+        val = Number(vals.start) || 0;
+      } else if (n.fieldName === 'duration' || /时长|长度|duration/i.test(desc)) {
+        val = Number(vals.duration);
+      } else if (n.fieldType === 'STRING' || n.fieldName === 'positive_prompt' || n.nodeName === 'JjkText' || n.nodeName === 'PrimitiveStringMultiline' || /生成词|提示词|prompt/i.test(desc)) {
+        val = vals.prompt ?? '';
+      }
+      if (val === undefined) {
+        const fb = (staticInputs || []).find(s => String(s.nodeId) === String(n.nodeId) && s.fieldName === n.fieldName);
+        val = fb ? fb.fieldValue : n.fieldValue;
+      }
+      mapped.push({
+        nodeId: String(n.nodeId),
+        nodeName: n.nodeName || '',
+        fieldName: n.fieldName,
+        fieldValue: val,
+        description: desc || n.fieldName
+      });
+    }
+    return (mapped.length && (!uploaded.some(Boolean) || imgNodes.length > 0)) ? mapped : staticInputs;
+  }
+  // Serialized into a trusted RunningHub top frame, never exposed as a page message listener.
+  // IMPORTANT: Every helper/constant referenced inside pageRequest MUST live inside pageRequest (because pageRequest.toString() is injected standalone).
+  async function pageRequest(arg) {
+    const CODE_MSG = {
+      301: '工作流参数或节点已变更（PARAMS_INVALID）',
+      307: '生成词包含敏感词，被平台拦截',
+      308: '图片或生成词未通过平台内容审核',
+      403: 'RunningHub 鉴权被拒或登录失效，请重新登录该账号',
+      412: 'RunningHub 登录已过期，请重新登录该账号',
+      423: '该账号无权使用当前算力模式（如 Plus 高显存或会员专属队列需会员权限）',
+      424: '该账号远端并发任务已达上限',
+      433: '该账号积分或第三方钱包余额不足',
+      460: '工作流模型需要激活，请先在网页端运行一次激活',
+      461: '工作流模型需要激活，请先在网页端运行一次激活',
+      4430: '提交过于频繁，触发平台限流，请稍后重试',
+      4436: '缺少必填工作流参数',
+      4437: '计费校验未通过',
+      4438: '该账号积分或钱包余额不足'
+    };
+    if (location.origin !== 'https://www.runninghub.ai') return { error: '请先打开 RunningHub 网页', rejected: true };
+    const routes = { balance: '/uc/getUserInfo', detail: '/api/webapp/detail', upload: '/upload/image', create: '/task/webapp/create', list: '/task/list', history: '/api/output/v2/history', cancel: '/task/cancel', failedReason: '/task/failedReason' };
+    if (!routes[arg.action]) return { error: '未知网页操作', rejected: true };
+    const ck = k => { const m = (document.cookie || '').match(new RegExp('(?:^|;\\s*)' + k + '=([^;]+)')); return m ? decodeURIComponent(m[1]) : ''; };
+    // 与 RunningHub 前端拦截器保持一致：优先取最新 Cookie 中的 Rh-Accesstoken，避免跨标签重新登录后读到旧 localStorage
+    const readAuthKey = k => localStorage.getItem(k) || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(k) : '') || ck(k);
+    let tok = ck('Rh-Accesstoken') || localStorage.getItem('Rh-Accesstoken') || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('Rh-Accesstoken') : '') || '';
+    if (tok && localStorage.getItem('Rh-Accesstoken') !== tok) { try { localStorage.setItem('Rh-Accesstoken', tok); } catch (_) {} }
+    for (const k of ['Rh-Comfy-Auth', 'Rh-Identify']) {
+      const cv = ck(k) || (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(k) : '');
+      if (!localStorage.getItem(k) && cv) { try { localStorage.setItem(k, cv); } catch (_) {} }
+    }
+    const teamId = localStorage.getItem('currentTeamId');
+    const teamHdr = (teamId && teamId !== '0' && teamId !== 'null') ? { 'X-Team-Id': teamId } : {};
+    // Diagnostics only: which login items exist (yes/no), never their values.
+    const env = `页面 ${location.pathname}；Accesstoken:${tok ? '有' : '无'} Comfy-Auth:${readAuthKey('Rh-Comfy-Auth') ? '有' : '无'} Identify:${readAuthKey('Rh-Identify') ? '有' : '无'}`;
+    if (!tok && arg.action !== 'detail') return { error: 'RunningHub 未登录，请在这个账号的网页中登录', code: 412, rejected: true, env };
+    const realm = window.wrappedJSObject || window;
+    const F = realm.fetch.bind(realm);
+    async function tryRefreshToken() {
+      const ref = ck('Rh-Refreshtoken') || localStorage.getItem('Rh-Refreshtoken');
+      if (!ref) return '';
+      try {
+        const o = { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ref, client: 'WEB', 'X-RH-Lang': 'zh-CN', 'User-Language': 'zh_CN' }, body: '{}', credentials: 'include' };
+        const r = await F('/uc/token/refresh', typeof cloneInto === 'function' ? cloneInto(o, realm) : o);
+        const j = await r.json().catch(() => null);
+        const nt = j && Number(j.code) === 0 && (j.data?.access_token || j.data?.accessToken || (typeof j.data === 'string' ? j.data : ''));
+        if (nt) { try { localStorage.setItem('Rh-Accesstoken', nt); } catch (_) {} return nt; }
+      } catch (_) {}
+      return '';
+    }
+    // 余额：和网页右上角一致。旧计费（OLD）看 getUserInfo.totalCoin，新计费（NEW）看 point/summary.balancePoint；另记钱包余额。
+    // 读用户信息这一步同时会领取当天（北京时间 0 点后）的登录赠送积分。
+    if (arg.action === 'balance') {
+      try {
+        let uid = '';
+        try { const b64 = tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'); uid = String(JSON.parse(atob(b64 + '='.repeat((4 - b64.length % 4) % 4))).sub || ''); } catch (_) {}
+        const post = async (p, b, curTok) => {
+          const H = Object.assign({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + curTok, client: 'WEB', 'X-RH-Lang': 'zh-CN', 'User-Language': 'zh_CN' }, teamHdr);
+          const ac = new realm.AbortController();
+          const tid = setTimeout(() => ac.abort(), 15000);
+          try {
+            const o = { method: 'POST', headers: H, credentials: 'include' };
+            const opt = typeof cloneInto === 'function' ? cloneInto(o, realm) : o;
+            opt.body = JSON.stringify(b || {});
+            opt.signal = ac.signal;
+            const r = await F(p, opt);
+            return r.json();
+          } finally {
+            clearTimeout(tid);
+          }
+        };
+        const n = v => (v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+        let points = null, wallet = null, billing = '', tries = 0;
+        for (; tries < 3; tries++) {
+          if (tries) await new Promise(r => setTimeout(r, 2000));
+          let [u, s] = await Promise.all([post('/uc/getUserInfo', uid ? { userId: uid } : {}, tok), post('/uc/point/summary', {}, tok)]);
+          if ((Number(u?.code) === 412 || Number(s?.code) === 412) && tries === 0) {
+            const nt = await tryRefreshToken();
+            if (nt) {
+              tok = nt;
+              [u, s] = await Promise.all([post('/uc/getUserInfo', uid ? { userId: uid } : {}, tok), post('/uc/point/summary', {}, tok)]);
+            }
+          }
+          if (Number(u?.code) === 412 || Number(s?.code) === 412) return { error: 'RunningHub 登录已过期，请重新登录该账号', code: 412, rejected: true, env };
+          billing = String(s?.data?.billingVersion || '');
+          const coin = n(u?.data?.totalCoin), pts = n(s?.data?.balancePoint);
+          points = billing === 'NEW' ? (pts ?? coin) : (coin ?? pts);
+          wallet = n(u?.data?.walletInfo?.balance);
+          const justGifted = !!u?.data?.loginCoinTriggered;
+          if (!((points != null && points <= 0 && !(wallet > 0)) || (justGifted && tries === 0))) break;
+        }
+        return { data: { points, wallet, billing }, trace: `${env}；余额 ${points}（${billing || '未知计费'}，读 ${Math.min(tries + 1, 3)} 次）` };
+      } catch (e) { return { error: '读取积分失败：' + String(e && e.message || e).slice(0, 120), rejected: true, env }; }
+    }
+    const controller = new realm.AbortController();
+    const timer = setTimeout(() => controller.abort(), arg.action === 'upload' ? 300000 : 90000);
+    let path = routes[arg.action];
+    let fetchSent = false;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const headers = Object.assign({ client: 'WEB', 'X-RH-Lang': 'zh-CN', 'User-Language': 'zh_CN' }, teamHdr);
+        if (tok) headers.Authorization = 'Bearer ' + tok;
+        let body;
+        path = routes[arg.action];
+        if (arg.action === 'upload') {
+          const bytes = Uint8Array.from(atob(arg.file.data), c => c.charCodeAt(0));
+          body = new realm.FormData();
+          const chunks = typeof cloneInto === 'function' ? cloneInto([bytes], realm) : [bytes];
+          const blobOptions = typeof cloneInto === 'function' ? cloneInto({ type: arg.file.type }, realm) : { type: arg.file.type };
+          body.append('image', new realm.Blob(chunks, blobOptions), arg.file.name);
+          const q = new URLSearchParams();
+          for (const key of ['Rh-Comfy-Auth', 'Rh-Identify']) { const value = readAuthKey(key); if (value) { q.set(key, value); headers[key] = value; } }
+          if (q.size) path += '?' + q.toString();
+        } else {
+          headers['Content-Type'] = 'application/json';
+          const payload = Object.assign({}, arg.body || {});
+          if (arg.action === 'create') {
+            let clientId = sessionStorage.getItem('clientIdGlobal');
+            if (!clientId) { clientId = crypto.randomUUID(); sessionStorage.setItem('clientIdGlobal', clientId); }
+            payload.clientId = clientId;
+            if (payload.usePersonalQueue === undefined) payload.usePersonalQueue = false;
+          }
+          body = JSON.stringify(payload);
+        }
+        const opts = { method: 'POST', headers, credentials: 'include', redirect: 'error' };
+        const options = typeof cloneInto === 'function' ? cloneInto(opts, realm) : opts;
+        options.body = body; options.signal = controller.signal;
+        fetchSent = true;
+        const res = await F(path, options);
+        // Task identifiers exceed JS's safe integer range. Preserve digit strings before parsing.
+        const text = await res.text();
+        const redact = s => String(s || '').replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]').replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]').replace(/("(?:access_?token|refresh_?token|apiKey|secretKey|sessionToken)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
+        const safeText = redact(text);
+        const trace = `${env}；${path.split('?')[0]} → HTTP ${res.status}；返回：${safeText.slice(0, 400)}`;
+        let j;
+        try { j = JSON.parse(text.replace(/("(?:taskId|id|fromId|prompt_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g, '$1"$2"')); }
+        catch (_) { return { error: `RunningHub 返回非 JSON（HTTP ${res.status}）`, rejected: res.status >= 400 && res.status < 500, trace }; }
+        // Auto-refresh token once on 412 / 401 (412/401 is an explicit pre-execution auth rejection).
+        if ((Number(j?.code) === 412 || res.status === 401) && attempt === 0) {
+          const nt = await tryRefreshToken();
+          if (nt) { tok = nt; fetchSent = false; continue; }
+        }
+        // The site's own upload call uses directReturn: the body has no code, only data {name, subfolder, is_zip, extracted_folder}.
+        if (arg.action === 'upload' && res.ok) {
+          const d = j && j.data && typeof j.data === 'object' ? j.data : j;
+          if (d && (d.name || d.extracted_folder) && (j.code === undefined || j.code === null || Number(j.code) === 0 || Number(j.code) === 200)) return { data: d, trace };
+        }
+        if (!res.ok || Number(j.code) !== 0) {
+          const codeNum = j?.code !== undefined && j?.code !== null ? Number(j.code) : undefined;
+          const friendly = codeNum != null && CODE_MSG[codeNum] ? CODE_MSG[codeNum] : '';
+          const rawMsg = String((j && (j.msg || j.message || j.error)) || '').slice(0, 120);
+          const detail = [friendly, rawMsg && rawMsg !== friendly ? rawMsg : ''].filter(Boolean).join('：');
+          const sample = detail ? '' : '；返回：' + safeText.slice(0, 160);
+          return { error: `RunningHub 拒绝请求（${arg.action}，HTTP ${res.status}，code ${j.code ?? '未知'}${detail ? '，' + detail : ''}${sample}）`, code: j.code, rejected: true, trace };
+        }
+        return { data: j.data, trace };
+      }
+      return { error: 'RunningHub 登录已失效（412）', code: 412, rejected: true, env };
+    } catch (e) {
+      if (!fetchSent) return { error: 'RunningHub 提交前参数准备异常：' + String(e && e.message || e).slice(0, 160), rejected: true, trace: env };
+      return { error: 'RunningHub 网页请求超时或连接中断，提交结果可能尚未返回', trace: `${env}；${path.split('?')[0]} 异常：${String(e && e.message || e).slice(0, 200)}` };
+    }
+    finally { clearTimeout(timer); }
+  }
+  function createTransport(api, log = () => {}) {
+    const opening = new Map();
+    async function tab(account) {
+      const tabs = await api.tabs.query({ cookieStoreId: account });
+      const old = tabs.find(t => (t.url || '').startsWith('https://www.runninghub.ai/'));
+      if (old) return old;
+      if (opening.has(account)) return opening.get(account);
+      const p = (async () => {
+        const t = await api.tabs.create({ url: URL_APP, cookieStoreId: account, active: false });
+        if (api.sessions && api.sessions.setTabValue) api.sessions.setTabValue(t.id, 'bamWorker', '1').catch(() => {});
+        if (api.tabs.hide) api.tabs.hide([t.id]).catch(() => {});
+        Promise.resolve(api.tabs.update?.(t.id, { autoDiscardable: false })).catch(() => {});
+        for (let n = 0; n < 60; n++) {
+          const current = await api.tabs.get(t.id).catch(() => null);
+          if (!current) throw Error('Invalid tab ID: RunningHub 网页在打开过程中被关闭');
+          if (current.status === 'complete' && (current.url || '').startsWith('https://www.runninghub.ai/')) return current;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+        throw Error('RunningHub 页面加载超时，请先打开账号完成登录');
+      })().finally(() => opening.delete(account));
+      opening.set(account, p); return p;
+    }
+    // "Invalid tab ID": the account's RunningHub page was closed (by hand, by a browser restart, or while it was loading).
+    // The request never reached the page, so it is safe to open the page again and send it once more.
+    const gone = e => /invalid tab id|no tab with id|tab .*(closed|not found)|could not establish connection/i.test(String(e && e.message || e));
+    async function request(account, action, body, file) {
+      const size = file ? `，文件 ${file.name} ${file.type} ${Math.round(file.data.length * 0.75 / 1024)}KB` : '';
+      let result, t;
+      for (let round = 0; ; round++) {
+        try {
+          t = await tab(account);
+          const execTimeoutMs = action === 'upload' ? 320000 : 105000;
+          let execTimer = null;
+          [result] = await Promise.race([
+            api.tabs.executeScript(t.id, { code: `(${pageRequest.toString()})(${JSON.stringify({ action, body, file })})`, frameId: 0, runAt: 'document_end' }),
+            new Promise((_, rej) => { execTimer = setTimeout(() => rej(Error(`RunningHub 页面响应超时 (${Math.round(execTimeoutMs / 1000)}s)`)), execTimeoutMs); })
+          ]).finally(() => { if (execTimer) clearTimeout(execTimer); });
+          break;
+        } catch (e) {
+          log('warn', `${action}${size}：没能在账号网页里执行 ${String(e && e.message || e).slice(0, 200)}${t ? '（标签 ' + t.url + '）' : ''}`);
+          if (gone(e) && round < 1) { await new Promise(r => setTimeout(r, 800)); continue; }
+          if (gone(e)) throw Object.assign(Error('这个账号的 RunningHub 网页被关闭了，没能发送请求（没有提交）'), { rejected: true });
+          throw e;
+        }
+      }
+      log(result && !result.error ? 'info' : 'warn', `${action}${size}：${result ? (result.error ? result.error + '；' : '成功；') + (result.trace || result.env || '') : '网页没有返回结果'}`);
+      if (!result || result.error) throw Object.assign(Error(result?.error || '网页没有返回结果'), { code: result?.code, rejected: !!result?.rejected });
+      return result.data;
+    }
+    async function close(account) {
+      if (!account || !api.tabs?.query || !api.tabs?.remove) return;
+      try {
+        const tabs = await api.tabs.query({ cookieStoreId: account, url: 'https://www.runninghub.ai/*' }).catch(() => []);
+        const ids = [];
+        for (const t of tabs) {
+          if (t.pinned) continue;
+          const isWorker = await api.sessions?.getTabValue?.(t.id, 'bamWorker').catch(() => null);
+          if (isWorker && !t.active) ids.push(t.id); // 只关插件自己开的、不在前台的 RunningHub 网页；用户自己开的或正在看的不动
+        }
+        if (ids.length) await api.tabs.remove(ids).catch(() => {});
+      } catch (_) {}
+    }
+    async function closeIdle(keepAccounts = new Set()) {
+      if (!api.tabs?.query || !api.tabs?.remove) return;
+      try {
+        const tabs = await api.tabs.query({ url: 'https://www.runninghub.ai/*' }).catch(() => []);
+        const ids = [];
+        for (const t of tabs) {
+          if (t.pinned || keepAccounts.has(t.cookieStoreId)) continue;
+          const isWorker = await api.sessions?.getTabValue?.(t.id, 'bamWorker').catch(() => null);
+          if (isWorker && !t.active) ids.push(t.id); // 只关插件自己开的、不在前台的 RunningHub 网页；用户自己开的或正在看的不动
+        }
+        if (ids.length) await api.tabs.remove(ids).catch(() => {});
+      } catch (_) {}
+    }
+    return { request, tab, close, closeIdle };
+  }
+  // H3数字人（2121528882910674946，一次提交一段）：图片 36/91/92/93/94/95（保留空位）、34 音频、87 生成词、97 音频起点、96 音频时长、
+  // 61 ResolutionSelector 的 aspect_ratio（选项带英文说明）和 megapixels
+  const MV_IMAGE_NODES = ['36', '91', '92', '93', '94', '95'];
+  const ASPECT_LABEL = { '1:1': '1:1 (Square)', '2:3': '2:3 (Portrait Photo)', '3:2': '3:2 (Photo)', '3:4': '3:4 (Portrait Standard)', '4:3': '4:3 (Standard)', '9:16': '9:16 (Portrait Widescreen)', '16:9': '16:9 (Widescreen)', '21:9': '21:9 (Ultrawide)' };
+  function mvInputs(d, uploaded, audio, prompt) {
+    const field = (nodeId, nodeName, fieldName, fieldValue, description) => ({ nodeId, nodeName, fieldName, fieldValue, description });
+    return [...MV_IMAGE_NODES.map((id, i) => field(id, 'LoadImage', 'image', uploaded[i] || '', `图片${i + 1}`)),
+      field('34', 'LoadAudio', 'audio', audio || '', '音频'),
+      field('87', 'PrimitiveStringMultiline', 'value', prompt || '', '生成词'),
+      field('97', 'PrimitiveFloat', 'value', Number(d.start) || 0, '音频起点'),
+      field('96', 'PrimitiveFloat', 'value', Number(d.duration), '音频时长'),
+      field('61', 'ResolutionSelector', 'aspect_ratio', ASPECT_LABEL[d.aspect] || ASPECT_LABEL['9:16'], '比例'),
+      field('61', 'ResolutionSelector', 'megapixels', Number(d.res), '分辨率')];
+  }
+  root.BAMRhWeb = { APP, APPS, appOf, IMAGE_NODES, MV_IMAGE_NODES, ASPECT_LABEL, URL_APP, inputs, infInputs, mvInputs, adaptInputs, pageRequest, createTransport };
+})(globalThis);
