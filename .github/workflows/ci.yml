@@ -1,0 +1,68 @@
+# 只读 CI：语法检查 + vendored 文件哈希校验。不构建、不发布、不写仓库。
+# Action 固定完整 commit SHA（防 tag 被移动投毒），版本写在行尾注释。
+name: CI (read-only checks)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: JS 语法检查（全部 JS）
+        run: |
+          fail=0
+          count=0
+          while IFS= read -r -d '' f; do
+            count=$((count+1))
+            node --check "$f" || fail=1
+          done < <(find src tools -name '*.js' -print0)
+          echo "checked $count JS files"
+          exit $fail
+
+      - name: manifest.json 合法性
+        run: node -e "const m=require('./manifest.json'); if(!m.version) process.exit(1); console.log('manifest version', m.version)"
+
+      # vendored 文件哈希须与 NOTICE 清单一致（防供应链篡改）。
+      # 二进制（wasm 等）可能不在源码快照仓库内：缺失只警告，存在则必须匹配。
+      - name: vendored 文件 SHA-256 校验
+        run: |
+          cat > /tmp/vendored.sha256 <<'EOF'
+          67a48f11645f85439f3fde4f2119042c16b374b910206b7a7a24f342e28dcae3  src/lib/ffmpeg-core/ffmpeg-core.js
+          9f57947a5bd530d8f00c5b3f2cb2a3492faa7e5d823315342d6a8656d0a6b7b7  src/lib/ffmpeg-core/ffmpeg-core.wasm
+          9ab9f98062a702fe52c2a604a40d8d30f6afe78a84df4434a66ba9775dc02f22  src/lib/ffmpeg/classes.js
+          05f368d7a7113f73fa473a75a30c52d893694e7362aa01ff9d41d548ce356578  src/lib/ffmpeg/const.js
+          619310d7ef5fe5fefa0a31927db862b7c291713cfef4d71753fa8aafd18f4db6  src/lib/ffmpeg/errors.js
+          cad19572420f7ead17272082d9582ebaed7f2856e19875542f83daf8d25d3b5d  src/lib/ffmpeg/index.js
+          72f80e6fd44fcd18b55c9a0deb3bc70b9bb37480cf969045ca4521f5a11300f5  src/lib/ffmpeg/types.js
+          8c2e0e16445f8d3a0acbb812f2c60541a92c88ed0bf9ffe96c52e7fb6c8b1d72  src/lib/ffmpeg/utils.js
+          6427aa6f5eeb424411f530bcc74b21ab7bf9f866e8cf18705692d6cb9172adbb  src/lib/ffmpeg/worker.js
+          EOF
+          fail=0
+          while read -r hash file; do
+            if [ ! -f "$file" ]; then
+              echo "::warning::vendored 文件不在仓库快照内，跳过校验: $file"
+              continue
+            fi
+            actual=$(sha256sum "$file" | awk '{print $1}')
+            if [ "$actual" != "$hash" ]; then
+              echo "::error::哈希不匹配: $file 期望 $hash 实际 $actual"
+              fail=1
+            else
+              echo "ok $file"
+            fi
+          done < /tmp/vendored.sha256
+          exit $fail
