@@ -470,6 +470,33 @@
     }
 
     const MAX_REMOTE_MEDIA_BYTES = 60 * 1024 * 1024;
+    // 安全修复（L13）：素材下载流式截断——Content-Length 预检 + 逐块累计超限取消，
+    // 不再整段 blob 入内存后才判大小。
+    async function readResponseBlobCapped(res, maxBytes) {
+      if (Number(res.headers?.get?.('content-length') || 0) > maxBytes) {
+        try { await res.body?.cancel(); } catch (_) {}
+        throw Error(`安全拦截：远程素材大小超出 ${Math.round(maxBytes / 1048576)}MB 安全上限`);
+      }
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        const blob = await res.blob();
+        if (blob.size > maxBytes) throw Error(`安全拦截：远程素材大小超出 ${Math.round(maxBytes / 1048576)}MB 安全上限`);
+        return blob;
+      }
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch (_) {}
+          throw Error(`安全拦截：远程素材大小超出 ${Math.round(maxBytes / 1048576)}MB 安全上限`);
+        }
+        chunks.push(value);
+      }
+      return new Blob(chunks, { type: res.headers?.get?.('content-type') || 'application/octet-stream' });
+    }
     async function fetchMediaBlob(ref, expectedKind = 'image', opts = {}) {
       const isRemote = !!(opts && opts.remote);
       const src = typeof ref === 'string' ? ref.trim() : String(ref?.path || ref?.url || ref?.data || '').trim();
@@ -495,7 +522,13 @@
         const gdriveId = extractGoogleDriveFileId(src);
         if (gdriveId) {
           if (gdrive?.downloadDriveInputFile) {
-            const gdRes = await gdrive.downloadDriveInputFile(gdriveId).catch(() => null);
+            // 安全修复（L12）：远程调用借 Drive 凭据读 fileId 时，只许本软件根文件夹内
+            // 文件；根外私有文件拒绝（公开链接仍走下方直链下载）。
+            const gdRes = await gdrive.downloadDriveInputFile(gdriveId, { remote: isRemote }).catch(err => {
+              if (isRemote && /根文件夹|root folder/i.test(String(err?.message || err))) throw err;
+              return null;
+            });
+            if (gdRes?.blocked) throw Error(gdRes.error || '安全拦截：远程调用仅允许读取本软件网盘根文件夹内的文件');
             if (gdRes?.blob?.size) {
               rawBlob = gdRes.blob;
               if (!leafName && gdRes.name) leafName = gdRes.name;
@@ -509,7 +542,7 @@
             for (const cand of directCandidates) {
               const res = await safeFetchMediaUrl(cand, 60000).catch(() => null);
               if (res && res.ok && !String(res.headers.get('content-type') || '').includes('text/html')) {
-                rawBlob = await res.blob();
+                rawBlob = await readResponseBlobCapped(res, MAX_REMOTE_MEDIA_BYTES);
                 break;
               }
             }
@@ -521,7 +554,7 @@
         } else {
           const res = await safeFetchMediaUrl(src, 60000);
           if (!res.ok) throw Error(`下载远程素材失败（HTTP ${res.status}）：${src.slice(0, 120)}`);
-          rawBlob = await res.blob();
+          rawBlob = isRemote ? await readResponseBlobCapped(res, MAX_REMOTE_MEDIA_BYTES) : await res.blob();
           if (!leafName) {
             const cleanUrl = src.split(/[?#]/)[0];
             leafName = safeDecodeUri(cleanUrl.split('/').pop() || '') || (expectedKind === 'audio' ? 'audio.wav' : 'image.png');
@@ -1157,8 +1190,8 @@
       }
 
       const ver = (api && api.runtime && typeof api.runtime.getManifest === 'function')
-        ? (api.runtime.getManifest()?.version || '1.6.9.4')
-        : '1.6.9.4';
+        ? (api.runtime.getManifest()?.version || '1.6.9.5')
+        : '1.6.9.5';
 
       return {
         ok: true,
@@ -1199,7 +1232,7 @@
 
     async function handleGetAiDocs(isRemote = true) {
       const schema = await handleGetSchema({}, isRemote);
-      const ver = schema.version || '1.6.9.4';
+      const ver = schema.version || '1.6.9.5';
       const [multiSkill, mvSkill] = await Promise.all([
         readLiveSkillFile('h3-multi-skill.md'),
         readLiveSkillFile('h3-mv-skill.md')
@@ -3029,8 +3062,13 @@
       if (!museBridge) return null;
       const st = typeof museBridge.publicState === 'function' ? museBridge.publicState() : null;
       if (!st || !st.configured || !st.connected) return null;
-      if (typeof museBridge.getCredentials !== 'function') return null;
-      const creds = await museBridge.getCredentials().catch(() => null);
+      // 安全修复（L3）：VideoKit 云中控是 owner 接口，走内部 owner 密钥通道，
+      // 不用连接码里的受限 MCP 密钥（它调 /videokit 会被网关拒绝）。
+      const credFn = typeof museBridge.getOwnerCredentials === 'function'
+        ? museBridge.getOwnerCredentials
+        : museBridge.getCredentials;
+      if (typeof credFn !== 'function') return null;
+      const creds = await credFn.call(museBridge).catch(() => null);
       if (!creds || !creds.workerUrl || !creds.apiKey) return null;
       return {
         workerUrl: String(creds.workerUrl).replace(/\/+$/, ''),

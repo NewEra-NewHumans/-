@@ -28,6 +28,24 @@
   const del = k => tx('readwrite', s => { s.delete(k); });
 
   let key = null, oldKey = null, meta = null, unlockWaiters = [], promptDone = false;
+  // 安全（C5）：主密码模式闲置自动锁定。默认 30 分钟无任何 enc/dec/解锁活动即清掉内存钥匙；
+  // auto 模式钥匙本就与密文同存、锁定无意义，不自动锁。正在 rekey 时顺延（rekeyBusy）。
+  // 可经 dispatch {op:'setAutoLock', minutes} 配置（0=关闭，上限 24 小时），存 IndexedDB 'autoLockMin'。
+  let autoLockMin = 30, lastActivityAt = Date.now(), autoLockTimer = null, rekeyBusy = false;
+  const touchActivity = () => { lastActivityAt = Date.now(); armAutoLock(); };
+  function armAutoLock() {
+    if (autoLockTimer) { clearTimeout(autoLockTimer); autoLockTimer = null; }
+    if (!key || !meta || meta.mode !== 'password' || !(autoLockMin > 0)) return;
+    const waitMs = Math.max(1000, autoLockMin * 60000 - (Date.now() - lastActivityAt));
+    autoLockTimer = setTimeout(() => {
+      autoLockTimer = null;
+      if (!key || !meta || meta.mode !== 'password') return;
+      if (rekeyBusy) { lastActivityAt = Date.now(); armAutoLock(); return; } // 正在换钥匙/迁移，顺延一个周期
+      key = null; oldKey = null;
+      try { root.dispatchEvent?.(new Event('bam.vault.autolocked')); } catch (_) {}
+    }, waitMs);
+    if (typeof autoLockTimer?.unref === 'function') autoLockTimer.unref();
+  }
   const rekeyHooks = [];
   const ready = new Promise(r => unlockWaiters.push(r));
   const opened = () => { for (const r of unlockWaiters.splice(0)) r(); };
@@ -52,6 +70,8 @@
   const init = (async () => {
     meta = await get('meta');
     promptDone = !!(await get('promptDone'));
+    const savedAutoLock = Number(await get('autoLockMin').catch(() => undefined));
+    if (Number.isFinite(savedAutoLock) && savedAutoLock >= 0) autoLockMin = Math.min(1440, savedAutoLock);
     // 安全（C18）：metaNext 是 setPassword 的暂存包裹。meta 已是同一份 password 包裹说明切换已完成，补清暂存与旧 dk；
     // 若 meta 仍是 auto 说明上次切换中途崩溃、可能已有部分密文换成新钥匙，保留 metaNext 供人工恢复，绝不自动删。
     const stagedMeta = await get('metaNext').catch(() => undefined);
@@ -71,7 +91,7 @@
         await put('dk', key);
       }
     }
-    if (key) opened();
+    if (key) { opened(); touchActivity(); }
   })().catch(e => { console.error('vault', e); });
 
   const isSealed = v => typeof v === 'string' && v.startsWith(PREFIX);
@@ -105,16 +125,28 @@
     if (isSealed(plain)) return plain;
     await init;
     if (!key) throw Error('已锁定：请先在控制台输入主密码');
+    touchActivity();
     return encWith(key, plain);
   }
   async function dec(v) {
     if (!isSealed(v)) return v || '';
     await init;
     if (!key) throw Error('已锁定：请先在控制台输入主密码');
+    touchActivity();
     return decWith([key, oldKey], v);
+  }
+  // 安全（C7）：旧版本明文凭据迁移。读到非 enc1: 明文时调用方应立即回写加密值，
+  // 不让明文永久躺在 storage 里。返回 {value, migrated}；锁定/空值/已加密时原样返回 migrated=false，
+  // 调用方解锁后下次读取再迁。gemini-keys 加载时已接入；其他模块（不在本次文件区）应同样接入。
+  async function migrateValue(v) {
+    if (!v || typeof v !== 'string' || isSealed(v)) return { value: v || '', migrated: false };
+    await init;
+    if (!key) return { value: v, migrated: false };
+    return { value: await enc(v), migrated: true };
   }
   // Re-encrypt everything with a new data key: every module turns each of its secrets with t(old) → new.
   async function rekey(next) {
+    rekeyBusy = true; // C5：换钥匙期间闲置锁定顺延，避免中途清钥匙
     const prev = key;
     oldKey = prev; key = next;
     // 正向/逆向都同时认新旧钥匙：hook 半途失败时已转与未转的密文混在一起，逆向回滚才能逐条转回旧钥匙，
@@ -130,13 +162,15 @@
       throw err;
     } finally {
       oldKey = null;
+      rekeyBusy = false;
+      touchActivity();
     }
   }
   async function setPassword(pw) {
     await init;
     if (!key) throw Error('已锁定');
     if (meta.mode === 'password') throw Error('已经设置了主密码');
-    if (String(pw || '').length < 6) throw Error('主密码至少 6 位');
+    if (String(pw || '').length < 10) throw Error('主密码至少 10 位'); // 安全：新设主密码最小 10 位，旧密码解锁不受影响
     const prevMeta = meta, prevKey = key;
     const salt = crypto.getRandomValues(new Uint8Array(16)), saltR = crypto.getRandomValues(new Uint8Array(16)), dk = await newKey(true), code = newCode();
     const wrapped = b64(await C.wrapKey('raw', dk, await kek(pw, salt), 'AES-KW'));
@@ -182,23 +216,23 @@
   async function resetWithRecovery(code, pw) {
     await init;
     if (meta.mode !== 'password' || !meta.wrappedR) throw Error('没有恢复码');
-    if (String(pw || '').length < 6) throw Error('新主密码至少 6 位');
+    if (String(pw || '').length < 10) throw Error('新主密码至少 10 位'); // 安全：改密/重置新密码最小 10 位，旧密码解锁不受影响
     let dk; try { dk = await unwrapR(code, true); } catch (_) { throw Error('恢复码不对'); }
     const salt = crypto.getRandomValues(new Uint8Array(16));
     meta = { ...meta, salt: b64(salt), wrapped: b64(await C.wrapKey('raw', dk, await kek(pw, salt), 'AES-KW')) };
     await put('meta', meta);
-    key = await unwrap(pw, false); opened(); return state();
+    key = await unwrap(pw, false); opened(); touchActivity(); return state();
   }
   async function unlock(pw) {
     await init;
     if (meta.mode !== 'password') return state();
     try { key = await unwrap(pw, false); } catch (_) { throw Error('主密码不对'); }
-    opened(); return state();
+    opened(); touchActivity(); return state();
   }
   async function changePassword(oldPw, pw) {
     await init;
     if (meta.mode !== 'password') throw Error('还没有设置主密码');
-    if (String(pw || '').length < 6) throw Error('新主密码至少 6 位');
+    if (String(pw || '').length < 10) throw Error('新主密码至少 10 位'); // 安全：改密/重置新密码最小 10 位，旧密码解锁不受影响
     let dk; try { dk = await unwrap(oldPw, true); } catch (_) { throw Error('原主密码不对'); }
     const salt = crypto.getRandomValues(new Uint8Array(16));
     meta = { ...meta, salt: b64(salt), wrapped: b64(await C.wrapKey('raw', dk, await kek(pw, salt), 'AES-KW')) };
@@ -245,6 +279,13 @@
     return {
       mode: meta ? meta.mode : 'auto',
       locked: !key,
+      autoLockMinutes: autoLockMin,
+      // C5：预计自动锁定时刻（主密码模式且已解锁时），UI 可显示倒计时；auto 模式为 0。
+      autoLockAt: (key && meta && meta.mode === 'password' && autoLockMin > 0) ? lastActivityAt + autoLockMin * 60000 : 0,
+      // 安全（C7）：auto 模式风险明示，UI 在密码库设置处应展示此文案。
+      autoModeRisk: (!meta || meta.mode === 'auto')
+        ? '当前为自动模式：加密钥匙与密文同存本机，整机/浏览器配置被拿走即可解密。重要账号建议设置主密码或改用 KeePass 密码库。'
+        : '',
       askSetup: !kpConfigured && !promptDone && (!meta || meta.mode === 'auto')
     };
   };
@@ -258,9 +299,20 @@
       case 'removePassword': return removePassword(msg.password);
       case 'retireToAuto': return retireToAuto(msg.password, Boolean(msg.force));
       case 'resetWithRecovery': return resetWithRecovery(msg.code, msg.password);
+      case 'setAutoLock': {
+        const m = Number(msg.minutes);
+        if (!Number.isFinite(m) || m < 0 || m > 1440) throw Error('自动锁定时长须为 0~1440 分钟（0=关闭）');
+        autoLockMin = m;
+        await put('autoLockMin', m);
+        touchActivity();
+        return state();
+      }
+      case 'lock': // C5：手动立即锁定（仅主密码模式；auto 模式无锁定概念）
+        if (meta && meta.mode === 'password') { key = null; oldKey = null; if (autoLockTimer) { clearTimeout(autoLockTimer); autoLockTimer = null; } }
+        return state();
       case 'dismissPrompt': await put('promptDone', true); promptDone = true; return state();
       default: throw Error('未知操作：' + msg.op);
     }
   }
-  root.BAMVault = { ready, enc, dec, isSealed, onRekey: fn => rekeyHooks.push(fn), isLocked: () => !key, dispatch };
+  root.BAMVault = { ready, enc, dec, migrateValue, isSealed, touchActivity, onRekey: fn => rekeyHooks.push(fn), isLocked: () => !key, dispatch };
 })(typeof window !== 'undefined' ? window : globalThis);

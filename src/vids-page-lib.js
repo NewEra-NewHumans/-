@@ -33,21 +33,23 @@
   const shortLabel = el => clean(el.getAttribute?.('aria-label') || el.textContent || el.getAttribute?.('title') || '');
 
   // ---- 文案表（唯一维护点）----
+  // I13：点击匹配收紧——只用全等（^...$）或词边界（\b...\b），不再宽松包含，
+  // 避免点到正文/提示词里带 generate/insert/download 字样的元素；中英文变体都在此清单维护。
   const TEXT = {
-    createAiVideos: [/^create ai videos?$/i, /create ai videos?/i, /^创建 ?AI ?视频/, /AI ?生成视频/],
-    aiVideo: [/^ai video$/i, /^ai 视频$/, /ai video/i],
+    createAiVideos: [/^create ai videos?$/i, /^创建 ?ai ?视频$/, /^ai ?生成视频$/],
+    aiVideo: [/^ai video$/i, /^ai 视频$/],
     modeCreate: [/^create$/i, /^创建$/, /^文生视频$/, /^text to video$/i],
-    modeAnimate: [/^animate$/i, /^图生视频$/, /^image to video$/i, /animate/i],
-    generate: [/^generate$/i, /^生成$/, /^generate video$/i, /generate/i],
-    insert: [/^insert$/i, /^插入$/, /insert (into|to) (scene|video|vid)/i, /insert/i],
-    addImage: [/add image/i, /upload image/i, /^ingredients?$/i, /add ingredient/i, /添加图片/, /上传图片/, /参考图/, /^upload$/i, /上传/],
-    portrait: [/^portrait$/i, /竖屏/, /9\s*[:：]\s*16/],
-    landscape: [/^landscape$/i, /横屏/, /16\s*[:：]\s*9/],
-    square: [/^square$/i, /方形/, /1\s*[:：]\s*1/],
-    omni: [/omni/i],
+    modeAnimate: [/^animate$/i, /^图生视频$/, /^image to video$/i],
+    generate: [/^generate$/i, /^generate video$/i, /^生成$/, /^生成视频$/],
+    insert: [/^insert$/i, /^插入$/, /^insert (into|to) (scene|video|vid)$/i, /^插入(到)?场景$/],
+    addImage: [/^(add|upload) (an? )?(image|ingredient)s?$/i, /^ingredients?$/i, /^添加图片$/, /^上传图片$/, /^参考图$/, /^upload$/i, /^上传$/],
+    portrait: [/^portrait$/i, /^竖屏$/, /^9\s*[:：]\s*16/],
+    landscape: [/^landscape$/i, /^横屏$/, /^16\s*[:：]\s*9/],
+    square: [/^square$/i, /^方形$/, /^1\s*[:：]\s*1/],
+    omni: [/\bomni\b/i],
     fileMenu: [/^file$/i, /^文件$/],
-    download: [/^download$/i, /^下载$/, /download/i],
-    mp4: [/mp4/i],
+    download: [/^download$/i, /^download (video|mp4)$/i, /^下载$/, /^下载(视频| ?mp4)$/i],
+    mp4: [/\bmp4\b/i, /\.mp4$/i],
     shareExport: [/^share$/i, /^export$/i, /^分享$/, /^导出$/],
     dismiss: [/^got it$/i, /^ok,? got it$/i, /^dismiss$/i, /^close$/i, /^我知道了$/, /^关闭$/, /^知道了$/, /^not now$/i, /^稍后$/, /^skip$/i, /^跳过$/],
     next: [/^next$/i, /^下一步$/, /^continue$/i, /^继续$/, /^start$/i, /^开始$/, /^create$/i],
@@ -71,17 +73,19 @@
     return out;
   }
   const disabled = el => !!el.disabled || el.getAttribute?.('aria-disabled') === 'true' || el.classList?.contains('disabled');
-  // 按文案找可点击元素：精确相等 > 开头匹配 > 包含；同分取文案最短的（避免点到大容器）。
+  // I13：文案规范化——小写、合并空白、去首尾标点，再与文案表全等/词边界模式匹配。
+  const normLabel = t => clean(t).toLowerCase().replace(/^[\s·•:：\-—|/\\()（）\[\]]+|[\s·•:：\-—|/\\()（）\[\]]+$/g, '');
+  // 按文案找可点击元素：规范化全等 > 词边界命中 > 组合文案命中（限长）；同分取文案最短的（避免点到大容器）。
   function findByText(patterns, { root = document, exclude = null, enabledOnly = false } = {}) {
     let best = null, bestScore = -1;
     for (const el of clickables(root)) {
       if (exclude && exclude(el)) continue;
       if (enabledOnly && disabled(el)) continue;
-      const t = shortLabel(el), full = label(el);
+      const t = shortLabel(el), nt = normLabel(t), full = label(el);
       let score = -1;
       for (const re of patterns) {
-        if (re.test(t)) score = Math.max(score, t.length <= 24 ? 3 : 2);
-        else if (re.test(full)) score = Math.max(score, 1);
+        if (re.test(nt)) score = Math.max(score, nt.length <= 24 ? 3 : 2);
+        else if (t.length <= 40 && re.test(normLabel(full))) score = Math.max(score, 1);
       }
       if (score < 0) continue;
       const rank = score * 1000 - Math.min(t.length, 200);
@@ -381,7 +385,7 @@
         steps.push(`比例设为 ${aspect}`);
       }
       if (!resOk) {
-        const r = await pickOption([new RegExp(`^${resolution}$`, 'i'), new RegExp(resolution, 'i')], resolution);
+        const r = await pickOption([new RegExp(`^${resolution}$`, 'i'), new RegExp(`\\b${resolution}\\b`, 'i')], resolution); // I13：词边界，不宽松包含
         if (!r.ok) return { ok: false, steps, error: r.error };
         steps.push(`分辨率设为 ${resolution}`);
       }
@@ -465,25 +469,33 @@
     return { ok: true, clicked: true };
   }
 
+  // I13：状态文本只取弹窗/状态区域（alert/status/dialog/toast/banner/aria-live），不扫正文，
+  // 避免用户提示词或场景文字里带 quota/blocked/generating 字样被误判为状态。
   function alertText() {
-    return qa('[role="alert"], [role="status"], [role="dialog"], [role="alertdialog"]').filter(visible)
+    return qa('[role="alert"], [role="status"], [role="dialog"], [role="alertdialog"], [aria-live="polite"], [aria-live="assertive"], [class*="toast" i], [class*="snackbar" i], [class*="banner" i]').filter(visible)
       .map(el => clean(el.innerText || el.textContent)).filter(Boolean).join(' | ').slice(0, 600);
   }
   function genStatus() {
     const kind = pageKind();
     if (kind === 'login') return { state: 'login', detail: '页面跳到了 Google 登录' };
     const alerts = alertText();
-    const body = clean(document.body?.innerText || '');
-    if (TEXT.quota.test(alerts) || TEXT.quota.test(body)) return { state: 'quota', detail: redactText(alerts || body, 160) };
+    const gen = generateButton();
+    if (TEXT.quota.test(alerts)) return { state: 'quota', detail: redactText(alerts, 160) };
+    // 正文兜底仅限强额度短语 + 多信号确认（Generate 变灰或消失），单靠正文出现 quota 字样不判
+    if (!gen || disabled(gen)) {
+      const body = clean(document.body?.innerText || '');
+      if (/limit reached|monthly limit|out of (credits|generations)|额度已用完|本月.*已用完|已达.*上限/i.test(body)) {
+        return { state: 'quota', detail: '页面提示额度已用完（正文强信号+按钮状态确认）' };
+      }
+    }
     const insert = findByText(TEXT.insert, { enabledOnly: true });
     if (insert) return { state: 'ready', detail: '片段已生成，可以 Insert' };
     if (TEXT.blocked.test(alerts)) return { state: 'blocked', detail: redactText(alerts, 160) };
     if (TEXT.failed.test(alerts)) return { state: 'failed', detail: redactText(alerts, 160) };
     const prog = qa('[role="progressbar"]').filter(visible)[0];
-    if (prog || TEXT.generating.test(alerts) || TEXT.generating.test(body.slice(0, 4000))) {
+    if (prog || TEXT.generating.test(alerts)) {
       return { state: 'generating', detail: redactText(alerts, 100) };
     }
-    const gen = generateButton();
     if (gen && disabled(gen)) return { state: 'generating', detail: 'Generate 按钮变灰，生成中' };
     return { state: 'unknown', detail: redactText(alerts, 100) };
   }

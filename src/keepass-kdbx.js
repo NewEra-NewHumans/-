@@ -497,12 +497,12 @@
       const kdfSalt = randBytes(32);
 
       let kdfDictBytes;
-      // 注意：这里是已有文档保存时的回退值（kdfInfo 缺失的旧/异常文档），保持 16MiB 不变，
-      // 不因新建库默认值提升而静默改变已有库的 KDF 参数；新建库默认值见 createNewKdbxDocument。
+      // 安全（C6）：已有文档保存时弱参数自动升级到至少 OWASP 下限 m=19MiB、t=2（见下方 argon 分支）；
+      // kdfInfo 缺失的旧/异常文档回退值也直接用 19MiB/t=2，不再写回更弱参数。强于下限的原参数原样保留。
       const kdfInfo = doc.kdfInfo || {
         kind: 'argon2',
         kdfUuid: C.UUID_KDF_ARGON2ID,
-        memoryBytes: 16 * 1024 * 1024,
+        memoryBytes: 19 * 1024 * 1024,
         iterations: 2,
         parallelism: 1,
         version: 0x13,
@@ -518,9 +518,12 @@
           { type: 0x05, name: 'R', value: rounds }
         ]);
       } else {
-        // 已有库保存沿用其原 memoryBytes；仅当原参数缺失/为 0 时回退 16MiB，不做参数升级。
-        const memBytes = Math.max(1024 * 1024, Number(kdfInfo.memoryBytes) || (16 * 1024 * 1024));
-        const iters = Math.max(1, Number(kdfInfo.iterations) || 2);
+        // 安全（C6）：保存即升级弱参数——内存不足 19MiB 补到 19MiB、迭代不足 2 补到 2，
+        // 并回写 doc.kdfInfo 使后续保存/状态一致；已达标或更强的参数不动（不降级）。
+        // 注意：升级后旧版 KeePass 客户端打开会稍慢，但参数仍是标准 Argon2id，兼容不受影响。
+        const memBytes = Math.max(19 * 1024 * 1024, Number(kdfInfo.memoryBytes) || 0);
+        const iters = Math.max(2, Number(kdfInfo.iterations) || 0);
+        if (doc.kdfInfo) { doc.kdfInfo.memoryBytes = memBytes; doc.kdfInfo.iterations = iters; }
         const lanes = Math.max(1, Number(kdfInfo.parallelism) || 1);
         const ver = Number(kdfInfo.version || 0x13);
         const isId = kdfInfo.kdfUuid !== C.UUID_KDF_ARGON2D;
@@ -873,10 +876,11 @@
       kdfInfo: {
         kind: 'argon2',
         kdfUuid: C.UUID_KDF_ARGON2ID,
-        // 仅新建库采用 OWASP 推荐的 Argon2id 参数 m=19MiB、t=2、p=1（原 16MiB 略低于推荐值）；
-        // 已有库打开后保存仍沿用其原参数，见 saveKdbxDocumentToBytes，不受此处影响。
-        memoryBytes: 19 * 1024 * 1024,
-        iterations: 2,
+        // 安全（C6）：新建库 Argon2id m=64MiB、t=3、p=1（KeePassXC 默认量级，高于 OWASP 下限 19MiB/t=2）。
+        // 解锁耗时：纯 JS/WASM Argon2 约为旧 19MiB/t=2 的 5 倍量级，桌面机通常 1~3 秒、弱机更久；
+        // 只影响新建库，旧库解锁参数不变。已有库保存时弱参数自动升级见 saveKdbxDocumentToBytes。
+        memoryBytes: 64 * 1024 * 1024,
+        iterations: 3,
         parallelism: 1,
         version: 0x13,
         type: 2
@@ -905,10 +909,13 @@
     return /^(recycle bin|回收站|trash)$/i.test(nm);
   }
 
-  function readEntryStringsMap(entryEl, session) {
+  // 安全（C5）：skipProtected=true 时受保护字段（密码/OTP 等）不解密，只记录「存在且非空」，
+  // raw 里该键为空串。列表/状态刷新走这条路，避免每次 inspect 把全库密码明文过一遍内存。
+  function readEntryStringsMap(entryEl, session, opts = {}) {
     const raw = {};
     const exactKey = {};
     const protFlags = {};
+    const presentFlags = {};
     for (const sEl of childEls(entryEl, 'String')) {
       const k = getElText(childEl(sEl, 'Key')).trim();
       if (!k) continue;
@@ -917,12 +924,19 @@
       exactKey[kl] = k;
       if (vEl && isProtectedValueEl(vEl)) {
         protFlags[kl] = true;
-        raw[kl] = vEl._secret ? session.unmaskString(vEl._secret) : getElText(vEl);
+        if (opts.skipProtected) {
+          raw[kl] = '';
+          presentFlags[kl] = Boolean(vEl._secret) || Boolean(getElText(vEl).trim());
+        } else {
+          raw[kl] = vEl._secret ? session.unmaskString(vEl._secret) : getElText(vEl);
+          presentFlags[kl] = Boolean(raw[kl]);
+        }
       } else {
         raw[kl] = getElText(vEl);
+        presentFlags[kl] = Boolean(raw[kl]);
       }
     }
-    return { raw, exactKey, protFlags };
+    return { raw, exactKey, protFlags, presentFlags };
   }
 
   function setEntryString(entryEl, session, keyName, value, isProtected = false) {
@@ -1021,7 +1035,11 @@
     return 'custom';
   }
 
-  function inspectDatabase(doc) {
+  // 安全（C5）：默认只查存在不解密全部密码（hasPassword/hasOtp 靠 presentFlags/字段名判定，
+  // secretMask 不再生成、UI 回退 ••••）。确需明文的内部路径显式传 {withSecrets:true}，
+  // 或用 readEntrySecretDetail 按条取。代价：靠密码形态推断的旧 API 条目（无 bam_entry_kind
+  // 且不在 API 分组）可能被判为 account——新建/迁移条目都写显式标记，不受影响。
+  function inspectDatabase(doc, opts = {}) {
     const { rootGroup, recycleUuid } = getMetaAndRoot(doc);
     const rootUuid = getElText(childEl(rootGroup, 'UUID')).trim();
     const rootName = getElText(childEl(rootGroup, 'Name')).trim() || '根目录';
@@ -1062,8 +1080,11 @@
         }
         for (const eEl of directEntries) {
           const uuid = getElText(childEl(eEl, 'UUID')).trim();
-          const { raw } = readEntryStringsMap(eEl, doc.session);
-          const otpSecret = C.pickOtpFromFields(raw);
+          const { raw, presentFlags } = readEntryStringsMap(eEl, doc.session, { skipProtected: !opts.withSecrets });
+          const otpSecret = opts.withSecrets ? C.pickOtpFromFields(raw) : '';
+          // OTP 字段名与 keepass-import 的 OTP_FIELD_KEYS 对齐（含 timeotp-* 编码字段），只查存在不解密。
+          const hasOtpField = ['otp', 'totp', 'timeotp-secret-base32', 'timeotp-secret', 'timeotp-secret-hex', 'timeotp-secret-base64', 'totp seed', 'totp-seed', '2fa', '2fa secret', '2fa密钥', '动态码', 'otpauth']
+            .some(k => presentFlags[k]);
           const histEl = childEl(eEl, 'History');
           const histCount = histEl ? childEls(histEl, 'Entry').length : 0;
           const groupLabel = gEl === rootGroup ? rootName : displayPath;
@@ -1081,12 +1102,13 @@
             apiService,
             apiId: raw.bam_api_id || '',
             apiEnabled: raw.bam_api_enabled !== '0',
-            secretMask: entryKind === 'api' && raw.password ? maskSecretPreview(raw.password) : '',
+            secretMask: entryKind === 'api' && opts.withSecrets && raw.password ? maskSecretPreview(raw.password) : '',
             title: raw.title || '',
             username: raw.username || '',
-            hasPassword: Boolean(raw.password),
-            hasOtp: Boolean(otpSecret),
+            hasPassword: Boolean(raw.password) || Boolean(presentFlags.password),
+            hasOtp: Boolean(otpSecret) || hasOtpField,
             url: raw.url || '',
+            allowSubdomainFill: raw.bam_allow_subdomain_fill === '1', // C2：条目显式开启才允许跨子域填入
             notes: raw.notes || '',
             containerName: cName,
             containerId: cId,

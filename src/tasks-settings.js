@@ -15,6 +15,10 @@
   const ltCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.longTasks', op, ...p }); if (!r?.ok) throw Error(r?.error || '长任务模块未响应'); return r.data; };
   const vidsCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.vids', op, ...p }); if (!r?.ok) throw Error(r?.error || 'Google Vids 后台未响应'); return r.data; };
   let vidsVisibleTab = false;
+  let autoLockMinutes = 30; // 安全（C5）：密码库闲置自动锁定分钟数，0=关闭
+  let vaultAutoModeRisk = '';
+  const vaultCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.vault', op, ...p }); if (!r?.ok) throw Error(r?.error || '密码库后台未响应'); return r.data; };
+  const keepassCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.keepass', op, ...p }); if (!r?.ok) throw Error(r?.error || '密码库后台未响应'); return r.data; };
   const topFilter = async () => { try { return (await browser.storage.local.get('topFilter')).topFilter !== false; } catch (_) { return true; } };
   let topOn = true;
   let adminPublishUnlocked = (() => { try { return sessionStorage.getItem('bam_admin_publish') === '1'; } catch (_) { return false; } })();
@@ -63,9 +67,14 @@
     { id: 'net_ai', title: '远程 AI 连接', items: [
       { type: 'action', label: '云端 AI / 远程 MCP 连接 (远程 AI 连接 / 私人云)',
         value: () => museSummaryText(),
-        note: () => museCfg.workerUrl
-          ? '把连接码发给任意支持 MCP 的远程 AI（ChatGPT / Claude / Cursor 等）即可远程调度多平台出片（数据与密钥完全由您本人掌控）'
-          : '登录一次 Cloudflare 即可免费开通，手机 / 远程 AI 随时控制火狐多账户管理',
+        note: () => {
+          const base = museCfg.workerUrl
+            ? '把连接码发给任意支持 MCP 的远程 AI（ChatGPT / Claude / Cursor 等）即可远程调度多平台出片（数据与密钥完全由您本人掌控）'
+            : '登录一次 Cloudflare 即可免费开通，手机 / 远程 AI 随时控制火狐多账户管理';
+          // 安全（L3/L9）：独立 MCP 密钥待部署 / 密钥已重置待失效时明示，避免旧连接码继续被用。
+          const warns = [museCfg.mcpKeyWarning, museCfg.keyResetWarning].filter(Boolean);
+          return warns.length ? base + '\n⚠️ ' + warns.join('\n⚠️ ') : base;
+        },
         buttons: () => museCfg.workerUrl
           ? [
               { label: '一键复制连接码', primary: true, run: () => copyMuseAllInOne() },
@@ -121,6 +130,19 @@
         get: () => ltCfg.autoHealGlobal !== false,
         set: async v => { ltCfg = await ltCall('saveConfig', { autoHealGlobal: !!v }); Tk.renderSettings(); } }
     ] },
+    { id: 'vault', title: '密码库', items: [
+      { type: 'number', label: '闲置自动锁定', unit: '分钟', min: 0, max: 1440, step: 5,
+        note: () => '密码库解锁后闲置达到此时长自动锁定（0=关闭）。' + (vaultAutoModeRisk ? '\n⚠️ ' + vaultAutoModeRisk : ''),
+        get: () => autoLockMinutes,
+        set: async v => {
+          const m = Math.max(0, Math.min(1440, Math.round(Number(v) || 0)));
+          // 两套密码库（主密码 vault + KeePass）同步同一闲置锁定策略。
+          await vaultCall('setAutoLock', { minutes: m });
+          await keepassCall('setAutoLock', { minutes: m }).catch(() => null);
+          autoLockMinutes = m;
+          toast(m ? `闲置 ${m} 分钟后自动锁定密码库` : '已关闭闲置自动锁定');
+        } }
+    ] },
     { id: 'diag', title: '诊断与工具', items: [
       { type: 'action', label: '运行日志', button: '打开', run: () => Tk.showLog() },
       { type: 'action', label: '导出日志文件', value: '下载 / FlowDiagnose', button: '导出', run: async () => { await Tk.call('exportLog'); toast('已导出到 下载/FlowDiagnose'); } },
@@ -129,11 +151,11 @@
     { id: 'about', title: '关于', items: [
       { type: 'info', label: '版本', value: () => mf.version, adminTrigger: true },
       { type: 'info', label: '浏览器', value: () => 'Firefox ' + ffVersion() },
-      { type: 'switch', label: '自动无感热更新',
+      { type: 'switch', label: '自动检查更新',
         note: () => museCfg.instanceMode === 'test'
           ? '当前为「测试窗口」，已自动锁定本机测试代码（不会在后台自动被云端覆盖）'
-          : '默认开启：启动及每 4 小时自动检测新版本；若有任务运行中、密码库处于已解锁状态或有未保存草稿，会自动暂缓并在控制台右上角提醒，空闲安全后再秒级无感热升级',
-        get: () => museCfg.autoUpdate !== false,
+          : '默认关闭。开启后启动及每 4 小时自动检测新版本；发现更新只提示待确认，须在下方点「立即无感升级」确认后才安装，不再后台无感热装',
+        get: () => museCfg.autoUpdate === true,
         set: async v => { museCfg = await museCall('saveConfig', { autoUpdate: !!v }); Tk.renderSettings(); } },
       { type: 'action', label: '云端自动更新',
         value: () => {
@@ -141,6 +163,7 @@
           if (u?.applying) return '🔄 正在校验 SHA-256 并执行本机无感热升级…';
           if (u?.lastApplyError) return `⚠️ 上次热升级未完成：${u.lastApplyError}`;
           if (u?.pendingIdleApply && u?.latest) return `⏳ 已就绪 v${u.latest.version}，正等待当前任务/已解锁密码库安全空闲后自动热升级`;
+          if (u?.pendingConfirm && u?.latest) return `🟡 有更新待确认：v${u.latest.version} 已就绪，点「立即无感升级」确认后安装`;
           if (u?.hasUpdate && u?.latest) {
             const kind = u.latest.isHotfixPatch ? `热修复补丁 v${u.latest.version}` : `新版本 v${u.latest.version}`;
             return `🟢 发现${kind}（${u.latest.notes || u.latest.filename || '可一键无感升级'}）`;
@@ -158,7 +181,9 @@
             ...(u?.latest ? [{ label: '下载更新包', busyLabel: '下载中…', run: () => downloadCloudSoftwareUpdate() }] : []),
             ...(museCfg.workerUrl && adminPublishUnlocked ? [{ label: '上传发布新版', run: () => publishCloudSoftwareUpdate() }] : [])
           ];
-        } }
+        },
+        // 安全（L4）：明示更新包签名校验状态，未配置发布公钥时只靠同源 SHA-256。
+        note: () => museCfg.updateSignatureNote || '' }
     ] }
   ];
   const val = v => (typeof v === 'function' ? v() : v);
@@ -586,9 +611,11 @@
   const museStateSig = m => JSON.stringify([
     !!m?.connected, !!m?.deploying, m?.deployStatus || '', m?.lastError || '',
     m?.workerUrl || '', m?.apiKeyPreview || '', m?.defaultDeliveryMode || '',
-    m?.autoUpdate !== false, m?.instanceMode || '',
+    m?.autoUpdate === true, m?.instanceMode || '', m?.mcpKeyWarning || '', m?.keyResetWarning || '',
+    m?.updateSignatureNote || '',
     m?.softwareUpdate?.hasUpdate || false, m?.softwareUpdate?.applying || false,
-    m?.softwareUpdate?.pendingIdleApply || false, m?.softwareUpdate?.latest?.version || ''
+    m?.softwareUpdate?.pendingIdleApply || false, m?.softwareUpdate?.pendingConfirm || false,
+    m?.softwareUpdate?.latest?.version || ''
   ]);
   // 读设置用到的后台数据：每一样最多等 1.5 秒，后台忙或没回应也照样把设置页画出来（以前会一直空白）
   const soon = (p, ms = 1500) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(Error('timeout')), ms))]);
@@ -605,13 +632,14 @@
         settingsRenderAgain = false;
         const curBody = document.getElementById('set-body');
         const openMore = new Set([...(curBody?.querySelectorAll('details.set-more[open]') || [])].map(d => d.dataset.sec));
-        const [s1, s3, s4, s6, s7, s8] = await Promise.allSettled([soon(Tk.engine('snapshot')), soon(topFilter()), soon(aiCall('state')), soon(museCall('state')), soon(ltCall('state')), soon(vidsCall('state'))]);
+        const [s1, s3, s4, s6, s7, s8, s9] = await Promise.allSettled([soon(Tk.engine('snapshot')), soon(topFilter()), soon(aiCall('state')), soon(museCall('state')), soon(ltCall('state')), soon(vidsCall('state')), soon(vaultCall('state'))]);
         snap = s1.status === 'fulfilled' ? s1.value : null;
         topOn = s3.status === 'fulfilled' ? s3.value : true;
         if (s4.status === 'fulfilled' && s4.value) aiInfo = s4.value;
         if (s6.status === 'fulfilled' && s6.value) museCfg = s6.value;
         if (s7.status === 'fulfilled' && s7.value?.config) ltCfg = s7.value.config;
         if (s8.status === 'fulfilled' && s8.value?.settings) vidsVisibleTab = !!s8.value.settings.visibleTab;
+        if (s9.status === 'fulfilled' && s9.value) { autoLockMinutes = Number(s9.value.autoLockMinutes) || 0; vaultAutoModeRisk = s9.value.autoModeRisk || ''; }
         await readSaveDir();
         if (curBody) curBody.replaceChildren(buildSettingsFragment(openMore));
       } while (settingsRenderAgain);
@@ -722,7 +750,7 @@
       const file = inp.files?.[0];
       if (!file) return;
       const metaVals = await form('上传发布云端更新包', [
-        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.4', placeholder: '1.6.9.4' },
+        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.5', placeholder: '1.6.9.5' },
         { label: '更新说明（可选）', type: 'text', value: '', placeholder: '简要说明更新内容' }
       ], '校验并上传', {
         text: `已选文件：${file.name}`,

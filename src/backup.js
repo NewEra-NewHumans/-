@@ -1,7 +1,7 @@
 /* 账号配置备份（导出 / 导入），在后台运行。
- * 内容：全部账号（容器名称、颜色、分组）、每个账号的登录 Cookie（Google / Flow / RunningHub）、Flow 登录邮箱密码和 2FA、
+ * 内容：全部账号（容器名称、颜色、分组）、每个账号白名单域名的登录 Cookie（Google / YouTube / Flow / RunningHub / Dola，安全 C9：白名单外域名如银行/邮箱会话不导出）、Flow 登录邮箱密码和 2FA、
  *       RunningHub 邀请码、Gemini Key。（RunningHub API Key 已停用，不导出。）
- * 文件一律加密：用导出时设的密码（PBKDF2-SHA256 60 万次）派生 AES-256-GCM 密钥；没有密码打不开，改动一个字节也打不开。
+ * 文件一律加密：用导出时设的密码（至少 12 位，PBKDF2-SHA256 60 万次）派生 AES-256-GCM 密钥；没有密码打不开，改动一个字节也打不开。导入旧备份不受新密码长度影响。
  * 导入按文件头 iter 解密，旧备份（31 万次）仍可导入；MIN_ITER 只挡异常低的伪造文件头。
  * 导入：按邮箱（没有邮箱按名称）对上已有账号，对不上就新建容器；Cookie 写回对应容器；已有的 Key 不重复添加。 */
 (root => {
@@ -155,7 +155,9 @@
       return out;
     }
     async function exportAll(password) {
-      if (String(password || '').length < 6) throw Error('密码至少 6 位');
+      // 安全（C9）：备份含全部账号密码/2FA/Key 与登录 cookie，单文件泄露即全量接管，
+      // 新导出密码最小 12 位（配合 PBKDF2 60 万次抗离线爆破）；导入旧备份不查长度，兼容不受影响。
+      if (String(password || '').length < 12) throw Error('导出密码至少 12 位（备份含全部账号凭据，请设强密码）');
       if (root.BAMVault?.isLocked?.() || (root.__bamKeePassVaultInstance?.isConfigured?.() && !root.__bamKeePassVaultInstance?.isUnlocked?.())) {
         throw Error('密码库处于锁定状态，请先解锁密码库后再导出配置');
       }
@@ -169,9 +171,22 @@
       const groupName = new Map((p.groups || []).map(g => [g.id, String(g.name || '').trim()]));
       const accounts = [];
       let cookieN = 0;
+      // 安全（C9）：导出只带白名单域名 cookie（与导入 C10 同一白名单），白名单外（银行/邮箱等
+      // 无关站点会话）不进备份文件，只计数+域名清单回传给 UI 提示，避免备份变成全站会话包。
+      let skippedCookies = 0;
+      const skippedDomainSet = new Set();
       for (const c of cs) {
         const id = c.cookieStoreId, meta = (p.accounts || {})[id] || {}, f = (flow || {})[id] || {};
-        const cookies = await cookiesOf(id);
+        const allCookies = await cookiesOf(id);
+        const cookies = [];
+        for (const ck of allCookies) {
+          const host = String(ck.domain || '').toLowerCase().replace(/^\./, '');
+          if (isAllowedCookieDomain(host)) cookies.push(ck);
+          else {
+            skippedCookies++;
+            if (skippedDomainSet.size < 50 && host) skippedDomainSet.add(host);
+          }
+        }
         cookieN += cookies.length;
         const gid = meta.groupId || meta.group;
         accounts.push({
@@ -209,7 +224,12 @@
         if (started) setTimeout(() => URL.revokeObjectURL(url), 120000);
         else URL.revokeObjectURL(url);
       }
-      return { accounts: accounts.length, cookies: cookieN, gemini: (gem || []).length };
+      return {
+        accounts: accounts.length, cookies: cookieN, gemini: (gem || []).length,
+        skippedCookies, skippedDomainList: [...skippedDomainSet],
+        // UI 展示点：导出完成提示应明示范围与跳过数，如「已导出 N 个账号（仅 Google/YouTube/Flow/RunningHub/Dola 登录 cookie，跳过白名单外 X 条）」。
+        scopeNote: '仅导出 Google/YouTube/Flow/RunningHub/Dola 白名单域名 cookie，白名单外站点会话不导出'
+      };
     }
     async function importAll(text, password) {
       const b = await open(text, password);

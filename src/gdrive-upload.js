@@ -965,12 +965,60 @@ function doPost(e) {
       };
     }
 
-    async function downloadDriveInputFile(fileId) {
+    // 安全修复（L12）：OAuth 模式下核对文件父链是否在本软件根文件夹内（只查不建）。
+    // 先按路径逐级查出根文件夹 ID，再沿文件 parents 向上比对 ID（防同名文件夹冒充）。
+    async function findOAuthFolderIdByPath(folderPath, token) {
+      const parts = cleanDrivePath(folderPath || cfg.rootFolder || 'FlowBrowserVideos').split('/').filter(Boolean);
+      let parentId = 'root';
+      for (const name of parts) {
+        const escaped = name.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        const q = `name = '${escaped}' and '${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+        const r = await fetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)&pageSize=1`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15000)
+        }).catch(() => null);
+        if (!r?.ok) return '';
+        const j = await r.json().catch(() => ({}));
+        parentId = j.files?.[0]?.id || '';
+        if (!parentId) return '';
+      }
+      return parentId;
+    }
+
+    async function isUnderOAuthRootFolder(fileId, token) {
+      const rootId = await findOAuthFolderIdByPath(cfg.rootFolder || 'FlowBrowserVideos', token);
+      if (!rootId) return false;
+      let frontier = [fileId];
+      const seen = new Set();
+      for (let depth = 0; depth < 12 && frontier.length; depth++) {
+        const next = [];
+        for (const curId of frontier) {
+          if (!curId || seen.has(curId)) continue;
+          seen.add(curId);
+          if (curId === rootId) return true;
+          const r = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(curId)}?fields=id,parents`, {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(15000)
+          }).catch(() => null);
+          if (!r?.ok) continue;
+          const meta = await r.json().catch(() => ({}));
+          for (const pid of (Array.isArray(meta.parents) ? meta.parents : [])) {
+            if (pid === rootId) return true;
+            next.push(pid);
+          }
+        }
+        frontier = next;
+      }
+      return false;
+    }
+
+    async function downloadDriveInputFile(fileId, opts = {}) {
       await loaded;
       if (!fileId) return null;
+      const isRemote = !!(opts && opts.remote);
       if (cfg.mode === 'oauth' && isConfigured()) {
         let token = await getOAuthAccessToken();
-        const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType`, {
+        const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=name,mimeType,size,parents`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15000)
         }).catch(() => null);
@@ -979,13 +1027,29 @@ function doPost(e) {
           token = await getOAuthAccessToken();
         }
         const meta = metaRes?.ok ? await metaRes.json().catch(() => ({})) : {};
+        // 安全修复（L12）：远程调用只许读本软件根文件夹内文件，根外私有文件拒绝；
+        // 本地用户操作不受限。Apps Script 路径模板已做同样的根文件夹校验。
+        if (isRemote && !(await isUnderOAuthRootFolder(fileId, token))) {
+          return { blocked: true, error: '安全拦截：远程调用仅允许读取本软件网盘根文件夹（' + (cfg.rootFolder || 'FlowBrowserVideos') + '）内的文件；根外文件请设为链接可看后用公开链接，或先移入根文件夹' };
+        }
+        // 安全修复（L13）：下载前按元数据大小预检，远程上限 60MiB、本地 300MiB。
+        const sizeCap = isRemote ? 60 * 1024 * 1024 : 300 * 1024 * 1024;
+        if (Number(meta.size || 0) > sizeCap) {
+          return { blocked: true, error: `安全拦截：网盘素材大小超出 ${Math.round(sizeCap / 1048576)}MiB 上限` };
+        }
         const binRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(60000)
         });
         if (binRes.status === 401) invalidateOAuthToken();
         if (binRes.ok) {
-          return { blob: await binRes.blob(), name: meta.name || '', mimeType: meta.mimeType || '' };
+          if (Number(binRes.headers.get('content-length') || 0) > sizeCap) {
+            try { await binRes.body?.cancel(); } catch (_) {}
+            return { blocked: true, error: `安全拦截：网盘素材大小超出 ${Math.round(sizeCap / 1048576)}MiB 上限` };
+          }
+          const blob = await binRes.blob();
+          if (blob.size > sizeCap) return { blocked: true, error: `安全拦截：网盘素材大小超出 ${Math.round(sizeCap / 1048576)}MiB 上限` };
+          return { blob, name: meta.name || '', mimeType: meta.mimeType || '' };
         }
       }
       if (cfg.mode === 'apps_script' && isConfigured()) {

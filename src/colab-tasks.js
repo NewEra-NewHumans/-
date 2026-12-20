@@ -299,8 +299,45 @@
       try { const [r] = await Promise.race([api.tabs.executeScript(session.tabId, { code }), new Promise((_, rej) => { timeout = setTimeout(() => rej(Error('页面脚本 20 秒没响应')), 20000); })]); return r; }
       finally { clearTimeout(timeout); }
     }
+    // I2：tunnel 地址身份验证。每次新部署生成随机挑战码，只把它的 SHA-256 哈希注入笔记本
+    // （第 1 格写进环境变量，第 2 格写进 ComfyUI 的 /bam/state 响应）；地址从页面文本提取后
+    // 必须回带同一哈希才信任，防伪造 BAM_COMFY_URL 把素材发到陌生服务器。
+    // 存量/手动启动的旧运行时没有挑战码：允许接管但记 warn，重新部署后自动启用验证。
+    const sha256Hex = async text => {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+      return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+    };
+    async function ensureChallenge() {
+      if (!session || session.challengeHash) return;
+      const bytes = new Uint8Array(32); crypto.getRandomValues(bytes);
+      session.challenge = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+      session.challengeHash = await sha256Hex(session.challenge);
+    }
+    // 把挑战哈希织进内置单元格（不改 colab-workflow.js 的 CELLS 本体，注入前内存改写）；
+    // 织入点对不上（上游改版）时返回 null，退回旧行为并告警，不阻断部署。
+    function cellsWithChallenge() {
+      const cells = W?.CELLS;
+      if (!Array.isArray(cells) || cells.length < 2 || !session?.challengeHash) return cells;
+      const marker = '"instance": str(uuid.uuid4())}';
+      if (!String(cells[1]).includes(marker)) { log('warn', '内置单元格结构已变化，挑战码未能织入，本次部署不做地址身份验证（待确认）'); return cells; }
+      const out = cells.slice();
+      out[0] = `import os as _bam_os; _bam_os.environ["BAM_CHALLENGE_HASH"] = "${session.challengeHash}"\n` + cells[0];
+      out[1] = String(cells[1]).replace(marker, '"instance": str(uuid.uuid4()), "challenge": __import__("os").environ.get("BAM_CHALLENGE_HASH", "")}');
+      return out;
+    }
+    // 校验某地址的 /bam/state 是否回带本次挑战哈希。无挑战码（存量/手动）视为 legacy 放行并标记。
+    async function verifyBase(url) {
+      const r = await fetch(url + '/bam/state', { credentials: 'omit', signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw Error('HTTP ' + r.status);
+      const st = await r.json().catch(() => null);
+      if (!st || st.protocol !== 2) throw Error('不是本软件的 ComfyUI 服务');
+      if (!session?.challengeHash) return 'legacy';
+      return st.challenge === session.challengeHash ? 'verified' : 'mismatch';
+    }
     async function comfy(path, opt = {}) {
       if (!session?.base) throw Error('还没有 ComfyUI 地址');
+      // I2：有挑战码但当前地址未通过验证时，绝不发送素材/任务（/bam/state 探活除外）
+      if (session.challengeHash && !session.baseVerified && path !== '/bam/state') throw Error('Colab 地址身份校验未通过，已停止发送素材，请重新部署运行时');
       const isUpload = path === '/upload/image';
       const isSafeGet = !opt.method || opt.method === 'GET';
       const maxRetries = opt.retries ?? (isUpload ? 3 : isSafeGet ? 2 : 0);
@@ -358,6 +395,7 @@
         await failStart('无法打开 Colab 标签页：' + String(e && e.message || e).slice(0, 120));
         return;
       }
+      await ensureChallenge(); // I2：每次新部署新挑战码
       log('info', '开始启动运行时'); await saveSession(); notify();
     }
     // 暂时性 G4 不可用 / 分配超时：先释放标签并尝试转交健康账号，本号进入冷却自动重连，绝不锁死账号或炸毁排队任务
@@ -475,7 +513,8 @@
       if (!o.ready) { if (tNow - bootAt > 120000) return failStart('笔记本两分钟没加载出来', o); return; }
       if (!session.ranAt && (o.url || (o.executing && !o.blank))) { session.ranAt = tNow; session.lastRunAttemptAt = tNow; session.step = '部署中'; log('info', 'Colab 已在运行（手动启动），直接接管'); await saveSession(); notify(); return; }
       if (!session.ranAt) {
-        const r = await page(buildRunAll(W?.CELLS)).catch(() => '');
+        await ensureChallenge();
+        const r = await page(buildRunAll(cellsWithChallenge())).catch(() => '');
         if (String(r).startsWith('extra-cells:')) {
           // I1：有额外非空单元格，停下提示，不运行未知代码；用户清掉后下一轮检查会自动继续
           const n = String(r).split(':')[1] || '?';
@@ -516,7 +555,7 @@
         if (tNow - lastAttempt >= G4_IDLE_RERUN_MS && reruns < MAX_IN_TAB_RERUNS) {
           session.inTabReruns = reruns + 1;
           session.lastRunAttemptAt = tNow;
-          const rr = await page(buildRunAll(W?.CELLS)).catch(() => '');
+          const rr = await page(buildRunAll(cellsWithChallenge())).catch(() => '');
           if (String(rr).startsWith('extra-cells:')) {
             session.step = '已停下：笔记本有额外非空单元格，请检查后清空';
             log('warn', '重新触发时发现额外非空单元格，已停下不运行');
@@ -535,8 +574,18 @@
       session.step = o.connected ? '部署中' : '连接 G4 中';
       if (o.url) {
         session.base = o.url;
-        try { await comfy('/bam/state'); } catch (e) { if (session !== me || me.state !== 'starting') return; session.base = ''; if (session.seenUrl !== o.url) session.seenUrlAt = tNow; session.seenUrl = o.url; session.step = tNow - session.seenUrlAt < 120000 ? '等待公网地址生效' : '地址连不上：' + String(e.message || e).slice(0, 80); await saveSession(); notify(); return; }
+        let verdict;
+        try { verdict = await verifyBase(o.url); } catch (e) { if (session !== me || me.state !== 'starting') return; session.base = ''; if (session.seenUrl !== o.url) session.seenUrlAt = tNow; session.seenUrl = o.url; session.step = tNow - session.seenUrlAt < 120000 ? '等待公网地址生效' : '地址连不上：' + String(e.message || e).slice(0, 80); await saveSession(); notify(); return; }
         if (session !== me || me.state !== 'starting') return;
+        if (verdict === 'mismatch') {
+          // I2：地址回带的挑战哈希对不上（伪造地址，或复用了旧部署的服务）——不信任、不发素材
+          session.base = ''; session.baseVerified = false;
+          session.step = '地址身份校验未通过：请停机后重新部署运行时（旧运行时需重新部署才带挑战码）';
+          if (!session.challengeWarned) { session.challengeWarned = true; log('warn', 'Colab 地址 ' + o.url + ' 挑战校验未通过，已拒绝使用该地址'); }
+          await saveSession(); notify(); return;
+        }
+        session.baseVerified = verdict === 'verified';
+        if (verdict === 'legacy' && !session.challengeWarned) { session.challengeWarned = true; log('warn', '接管的运行时没有挑战码（存量/手动启动），本次不做地址身份验证；重新部署后自动启用'); }
         session.state = 'ready'; session.readyAt = tNow; session.recoverCount = 0; session.g4RetryCount = 0;
         delete session.g4RetryAt; delete session.manualWarm; delete session.retunnelTried; delete session.forceBootOnce;
         session.step = '运行中';
@@ -565,6 +614,12 @@
         if (!r.ok) return false;
         const ct = r.headers?.get?.('content-type') || '';
         if (ct && /text\/html/i.test(ct)) return false;
+        // I2：会话带挑战码时，地址必须回带同一哈希才算可达（防恢复/接管时采纳伪造地址）
+        if (session?.challengeHash) {
+          const st = await r.json().catch(() => null);
+          if (!st || st.challenge !== session.challengeHash) return false;
+          if (session.base === url) session.baseVerified = true;
+        }
         return true;
       } catch (_) {
         return false;
@@ -636,7 +691,7 @@
           if (o.ready) break;
         }
         if (finalProbe?.url && await reachable(finalProbe.url)) {
-          session = { ...(session || {}), state: 'ready', tabId: tempTabId, base: finalProbe.url, startedAt: session?.startedAt || Date.now(), readyAt: Date.now(), ranAt: session?.ranAt || Date.now(), step: '运行中', email: finalProbe.email || session?.email || '' };
+          session = { ...(session || {}), state: 'ready', tabId: tempTabId, base: finalProbe.url, baseVerified: !!session?.challengeHash, startedAt: session?.startedAt || Date.now(), readyAt: Date.now(), ranAt: session?.ranAt || Date.now(), step: '运行中', email: finalProbe.email || session?.email || '' };
           delete session.needsCloudVerify;
           tempTabId = null; // 已接管，不关闭
           pinTabAlive(session.tabId);
@@ -762,6 +817,7 @@
           const liveProbe = await probeTab(oldTabId).catch(() => null);
           if (liveProbe?.url && await reachable(liveProbe.url)) {
             session.base = liveProbe.url;
+            session.baseVerified = !!session.challengeHash;
             session.state = 'ready';
             session.step = '运行中';
             lastError = '';
@@ -778,9 +834,10 @@
             session.lastRunAttemptAt = ts;
             session.inTabReruns = 0;
             session.base = '';
+            session.baseVerified = false;
             session.step = '复用现有 G4 重建公网隧道…';
             lastError = '';
-            const rtr = await page(buildRunAll(W?.CELLS)).catch(() => '');
+            const rtr = await page(buildRunAll(cellsWithChallenge())).catch(() => '');
             if (String(rtr).startsWith('extra-cells:')) {
               session.step = '已停下：笔记本有额外非空单元格，请检查后清空';
               log('warn', '重建隧道时发现额外非空单元格，已停下不运行');
@@ -850,7 +907,8 @@
         if (!isOurNb(o.href, settings.notebook)) continue;
         if (o.url && await reachable(o.url)) {
           const ts = now();
-          session = { ...(session || {}), state: 'ready', tabId: id, base: o.url, startedAt: session?.startedAt || ts, deployStartedAt: ts, readyAt: ts, ranAt: session?.ranAt || ts, step: '运行中', email: o.email || session?.email || '' };
+          session = { ...(session || {}), state: 'ready', tabId: id, base: o.url, baseVerified: !!session?.challengeHash, startedAt: session?.startedAt || ts, deployStartedAt: ts, readyAt: ts, ranAt: session?.ranAt || ts, step: '运行中', email: o.email || session?.email || '' };
+          if (!session.challengeHash) log('warn', '接管的运行时没有挑战码（存量/手动启动），本次不做地址身份验证；重新部署后自动启用');
           pinTabAlive(id);
           lastError = ''; log('info', '接管已在运行的 Colab：' + o.url); await saveSession(); notify(); return true;
         }
@@ -858,6 +916,7 @@
           const alreadyRan = !o.blank && !!(o.executing || o.connected);
           const ts = now();
           session = { state: 'starting', tabId: id, startedAt: ts, deployStartedAt: ts, ...(alreadyRan ? { ranAt: ts, lastRunAttemptAt: ts, inTabReruns: 0 } : {}), step: alreadyRan ? '部署中（手动启动）' : '打开 Colab 笔记本', email: o.email || '' };
+          if (!alreadyRan) await ensureChallenge(); // I2：由我们注入部署的才生成挑战码；手动已跑的走 legacy
           pinTabAlive(id);
           lastError = ''; log('info', alreadyRan ? '发现手动启动的 Colab，等它部署好' : '接管已打开的 Colab 标签，准备自动注入部署'); await saveSession(); notify(); return true;
         }
@@ -1556,11 +1615,13 @@
         const m = String(msg.url || '').trim().replace(/\/$/, '').match(/^https:\/\/[a-z0-9-]+\.trycloudflare\.com\/?$/);
         if (!m) throw Error('请粘贴 https://xxxx.trycloudflare.com 这样的地址');
         // 没有会话（比如重启过浏览器）也能接上已经在跑的运行时
-        const test = await fetch(m[0] + '/bam/state', { credentials: 'omit', signal: AbortSignal.timeout(15000) }).then(r => r.ok, e => { throw Error('连不上这个地址：' + (e.message || e)); });
-        if (!test) throw Error('这个地址不是 ComfyUI（或运行时已关闭）');
+        // I2：手动粘贴是用户亲自确认的地址；会话有挑战码时仍须回带同一哈希，对不上拒绝
+        let verdict;
+        try { verdict = await verifyBase(m[0]); } catch (e) { throw Error('连不上这个地址或不是本软件的 ComfyUI：' + String(e.message || e).slice(0, 80)); }
+        if (verdict === 'mismatch') throw Error('这个地址的身份校验未通过（不是本次部署的运行时），已拒绝');
         if (session?.state === 'stopping') throw Error('正在停机，请等待确认');
         if (!session) session = { state: 'ready', tabId: null, startedAt: Date.now(), step: '运行中' };
-        session.base = m[0]; session.state = 'ready'; session.readyAt = session.readyAt || Date.now(); session.step = '运行中';
+        session.base = m[0]; session.baseVerified = verdict === 'verified'; session.state = 'ready'; session.readyAt = session.readyAt || Date.now(); session.step = '运行中';
         settings.running = true; await DB.set('colabSettings', settings);
         log('info', '手动填入 ComfyUI 地址：' + m[0]); await saveSession(); notify(); void (deps.onWake ? deps.onWake() : tick()); return true;
       }

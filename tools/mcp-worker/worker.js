@@ -429,6 +429,31 @@ const ALLOWED_DRIVE_UPLOAD_HOSTS = new Set([
   'script.googleusercontent.com'
 ]);
 const MAX_TRANSFER_BYTES = 300 * 1024 * 1024;
+// 安全修复（L13）：流式读取并累计字节数，超限取消上游。无 body 流时回退 arrayBuffer 后复核。
+async function readBodyCapped(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > maxBytes) throw new Error(`响应大小超出安全上限（${Math.round(maxBytes / (1024 * 1024))} MiB）`);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch (_) {}
+      throw new Error(`响应大小超出安全上限（${Math.round(maxBytes / (1024 * 1024))} MiB）`);
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+  return out.buffer;
+}
 let ephemeralOAuthSecret = '';
 
 function sanitizeJsonPayload(val, depth = 0) {
@@ -655,6 +680,7 @@ async function resolveMuseAuth(request, env) {
   const apiToken = String(env.MUSE_API_TOKEN || '').trim();
   const bridgeSecret = String(env.BRIDGE_SECRET || '').trim();
   const releasePubToken = String(env.RELEASE_PUBLISH_TOKEN || '').trim();
+  const mcpApiKey = String(env.MCP_API_KEY || '').trim();
   const singleTenantOnly = String(env.SINGLE_TENANT_ONLY || '').trim() === '1';
   // 安全修复（L1/L15）：区分凭据种类。owner = 网关主密钥；release = 仅发布更新的
   // RELEASE_PUBLISH_TOKEN（不再等同 owner）；self = 多租户自备 fbk 密钥；
@@ -665,6 +691,12 @@ async function resolveMuseAuth(request, env) {
   );
   if (ownerMatch) {
     return { ok: true, roomName: isSelfProvisionedKey(token) ? await deriveRoomName(token) : 'singleton', isOwner: true, kind: 'owner', canPublishUpdate: true };
+  }
+  // 安全修复（L3 三把密钥拆分）：独立 MCP 密钥只许 /mcp 工具路由（等同 OAuth 委托
+  // 权限面），房间映射到 owner 房间；不能调 REST/发布更新/VideoKit/bridge。
+  if (mcpApiKey && await timingSafeSecretEq(token, mcpApiKey)) {
+    const ownerTok = apiToken || bridgeSecret;
+    return { ok: true, roomName: isSelfProvisionedKey(ownerTok) ? await deriveRoomName(ownerTok) : 'singleton', isOwner: false, kind: 'mcp', canPublishUpdate: false };
   }
   if (releasePubToken && await timingSafeSecretEq(token, releasePubToken)) {
     return { ok: true, roomName: 'singleton', isOwner: false, kind: 'release', canPublishUpdate: true };
@@ -786,7 +818,7 @@ async function performCloudTransfer(body, env, originUrl, sqlMediaStore = null, 
         if (partRes.status !== 206 && !partRes.ok) {
           throw new Error(`拉取上游视频分片失败 HTTP ${partRes.status}`);
         }
-        const buf = await partRes.arrayBuffer();
+        const buf = await readBodyCapped(partRes, expectedLen);
         if (buf.byteLength !== expectedLen) {
           throw new Error(`上游分片长度不符（期望 ${expectedLen}，实际 ${buf.byteLength}）`);
         }
@@ -838,7 +870,13 @@ async function performCloudTransfer(body, env, originUrl, sqlMediaStore = null, 
     // Single-stream fetch for smaller files or non-Range servers
     const fullRes = await safeWorkerFetch(sourceUrl, {}, selfHost);
     if (!fullRes.ok) throw new Error(`拉取上游视频失败 HTTP ${fullRes.status}`);
-    const fullBuf = await fullRes.arrayBuffer();
+    // 安全修复（L13）：transfer 流式截断——先按 Content-Length 预检，再逐块累计，
+    // 超过上限立即取消上游读取，不再整段缓冲后才判大小（防内存耗尽）。
+    if (Number(fullRes.headers.get('content-length') || 0) > MAX_TRANSFER_BYTES) {
+      try { await fullRes.body?.cancel(); } catch (_) {}
+      throw new Error(`视频大小超出安全传输上限（${Math.round(MAX_TRANSFER_BYTES / (1024 * 1024))} MiB）`);
+    }
+    const fullBuf = await readBodyCapped(fullRes, MAX_TRANSFER_BYTES);
     totalBytes = fullBuf.byteLength;
     if (!(totalBytes > 0)) throw new Error('上游视频大小为 0');
     if (totalBytes > MAX_TRANSFER_BYTES) {
@@ -1786,6 +1824,7 @@ export class FlowBrowserHub {
           'Content-Disposition': `attachment; filename="${safeName}"`,
           'X-Update-Version': String(manifest.version || ''),
           'X-Update-Sha256': String(manifest.sha256 || ''),
+          'X-Update-Signature': String(manifest.signature || ''),
           'Cache-Control': 'no-store',
           ...corsHeaders()
         };
@@ -1848,6 +1887,12 @@ export class FlowBrowserHub {
         const filename = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || `flow-ext-${version}.xpi`;
         const notes = safeDecodeUri(request.headers.get('x-update-notes') || '').trim().slice(0, 600);
         const expectedSha = String(request.headers.get('x-update-sha256') || '').trim().toLowerCase();
+        // 安全修复（L4）：透传发布方 Ed25519 签名（对 sha256 十六进制串的签名，base64）。
+        // Worker 只存不验（私钥不在网关），扩展端用预置公钥验签。
+        const signature = String(request.headers.get('x-update-signature') || '').trim().slice(0, 256);
+        if (signature && !/^[A-Za-z0-9+/=_-]+$/.test(signature)) {
+          return jsonResp({ ok: false, error: '更新包签名格式无效' }, 400);
+        }
 
         const buf = await request.arrayBuffer();
         if (!buf || !buf.byteLength) return jsonResp({ ok: false, error: '更新包内容为空' }, 400);
@@ -1887,6 +1932,7 @@ export class FlowBrowserHub {
           size: buf.byteLength,
           chunkCount,
           sha256: actualSha,
+          signature,
           notes,
           storageBackend,
           updatedAt: Date.now()
@@ -2600,8 +2646,8 @@ loadConfig();
       }
       // 安全修复（L1/L15）：OAuth 委托令牌只允许 MCP 工具路由；RELEASE_PUBLISH_TOKEN
       // 只允许软件更新 PUT/POST；软件更新发布要求 owner 或专用发布令牌。
-      if (auth.kind === 'oauth' && path !== '/mcp') {
-        return jsonResp({ ok: false, error: 'Forbidden: OAuth delegated token may only use the MCP tool route' }, 403);
+      if ((auth.kind === 'oauth' || auth.kind === 'mcp') && path !== '/mcp') {
+        return jsonResp({ ok: false, error: 'Forbidden: delegated MCP credential may only use the MCP tool route' }, 403);
       }
       if (auth.kind === 'release' && !(path === '/api/v1/software-update' && (request.method === 'PUT' || request.method === 'POST'))) {
         return jsonResp({ ok: false, error: 'Forbidden: release publish token may only publish software updates' }, 403);

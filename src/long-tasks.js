@@ -6,6 +6,12 @@
   const KV_LONG_CFG = 'bamLongTasksConfig';
   const NON_RETRYABLE_RE = /违反.{0,20}政策|内容政策|知名人士|肖像保护|真实人脸|policy|public figure|celebrit|violat|unsafe|nsfw|sensitive|prohibited|content filter|blocked by|copyright|违规|敏感|审核|不合规|色情|暴力|政治|版权|被 Flow 拒绝|请先在.{0,15}选择|缺少提示词|图片.{0,6}已丢失|音频已丢失|主密码|gemini_quota_exhausted|Gemini\s*优化失败|优化提示词失败|Gemini.{0,24}(?:429|配额耗尽|RESOURCE_EXHAUSTED)|已手动取消|容器已移除|无可用账号/i;
   const COLAB_WAKE_COOLDOWN_MS = 30000;
+  // 安全修复（L13 远程配额）：常驻任务最小间隔 5 分钟；远程长任务活跃总数上限 20
+  // （含常驻 ≤10）；单任务批次数上限 50。阈值宽松，只防远程滥用刷爆本机队列。
+  const MIN_SCHEDULE_INTERVAL_MIN = 5;
+  const MAX_REMOTE_ACTIVE_JOBS = 20;
+  const MAX_REMOTE_SCHEDULE_JOBS = 10;
+  const MAX_BATCHES_PER_JOB = 50;
 
   function isTerminalFailedStatus(st) {
     return st === 'failed' || st === 'error' || st === 'unknown' || st === 'cancelled';
@@ -343,7 +349,7 @@
       if (!job.nextRunAt) {
         job.nextRunAt = job.dailyAt
           ? computeNextDailyMs(job.dailyAt, now)
-          : now + Math.max(1, Number(job.everyMinutes) || 60) * 60000;
+          : now + Math.max(MIN_SCHEDULE_INTERVAL_MIN, Number(job.everyMinutes) || 60) * 60000;
         return true;
       }
       if (now < job.nextRunAt) return false;
@@ -352,7 +358,7 @@
       job.runCount = (job.runCount || 0) + 1;
       job.nextRunAt = job.dailyAt
         ? computeNextDailyMs(job.dailyAt, now + 2000)
-        : now + Math.max(1, Number(job.everyMinutes) || 60) * 60000;
+        : now + Math.max(MIN_SCHEDULE_INTERVAL_MIN, Number(job.everyMinutes) || 60) * 60000;
 
       try {
         if (job.routineOp === 'loginCheck' && deps.accountAction) {
@@ -446,8 +452,20 @@
         throw Error('安全拦截：远程通道禁止创建 loginCheck 本机巡检任务');
       }
 
+      // 安全修复（L13）：远程活跃长任务总数上限（常驻子集另限），本地创建不受限。
+      if (remoteFlag) {
+        const remoteActive = jobs.filter(j => j.remoteOwned === true && (j.status === 'running' || j.status === 'paused'));
+        if (remoteActive.length >= MAX_REMOTE_ACTIVE_JOBS) {
+          throw Error(`安全拦截：远程长任务活跃总数已达上限 ${MAX_REMOTE_ACTIVE_JOBS}，请先取消或等待现有任务结束`);
+        }
+        if (mode === 'schedule' && remoteActive.filter(j => j.mode === 'schedule').length >= MAX_REMOTE_SCHEDULE_JOBS) {
+          throw Error(`安全拦截：远程常驻任务已达上限 ${MAX_REMOTE_SCHEDULE_JOBS}`);
+        }
+      }
+
       if (mode === 'schedule') {
-        const everyMinutes = body.everyMinutes ? Math.max(1, Number(body.everyMinutes) || 60) : 0;
+        // 安全修复（L13）：常驻间隔下限 5 分钟（原 1 分钟可被远程刷爆）。
+        const everyMinutes = body.everyMinutes ? Math.max(MIN_SCHEDULE_INTERVAL_MIN, Number(body.everyMinutes) || 60) : 0;
         const dailyAt = body.dailyAt ? String(body.dailyAt).trim() : '';
         if (dailyAt && !parseDailyHm(dailyAt)) throw Error('dailyAt 时间格式应为 HH:MM（如 09:00）');
         if (!everyMinutes && !dailyAt) throw Error('常驻定时任务请指定 everyMinutes（间隔分钟）或 dailyAt（每日时间 HH:MM）');
@@ -494,6 +512,9 @@
         : (body.batchId ? [String(body.batchId)] : []);
       const watchTaskIds = Array.isArray(body.watchTaskIds) ? body.watchTaskIds.filter(Boolean) : [];
 
+      if (rawBatches.length > MAX_BATCHES_PER_JOB) {
+        throw Error(`安全拦截：单长任务批次数超出上限 ${MAX_BATCHES_PER_JOB}`);
+      }
       if (!rawBatches.length && !watchBatchIds.length && !watchTaskIds.length) {
         throw Error('创建长任务需要提供生成批次（batches / segments）或要托管看护的现有 batchId / watchTaskIds');
       }
@@ -604,6 +625,11 @@
           }
         }
       } else if (action === 'runNow' && job.mode === 'schedule') {
+        // 安全修复（L13）：远程立即触发冷却 60 秒，防绕过最小间隔刷触发。
+        if (isRemote && Date.now() - (job.lastRunNowAt || 0) < 60000) {
+          throw Error('安全拦截：远程立即触发冷却中（60 秒），请稍后再试');
+        }
+        job.lastRunNowAt = Date.now();
         job.nextRunAt = Date.now();
         job.status = 'running';
         const t = setTimeout(() => { void tick(); }, 50);

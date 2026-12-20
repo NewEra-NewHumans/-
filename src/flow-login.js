@@ -713,6 +713,28 @@
           clickExactSkip()) {
         return { acted: true, step: '跳过可选加速/推广提示' };
       }
+      // 安全（C4）：OAuth 同意只自动点「已知应用」。判定依据（从现有登录流程归纳）：
+      // 无 client_id = Google 自家 speedbump/条款确认，可自动；有 client_id 时回跳域名
+      // （redirect_uri/continue/next）必须是已知平台（Google 系、RunningHub、Dola）。
+      // 未知应用（攻击者注册的 OAuth 客户端）一律停下 manualWait，把标签切到前台等用户
+      // 手动看清授权对象后自己点允许，点完流程自动继续——绝不替用户盲签第三方授权。
+      try {
+        const cur = new URL(location.href);
+        const clientId = cur.searchParams.get('client_id') || '';
+        if (clientId) {
+          const back = cur.searchParams.get('redirect_uri') || cur.searchParams.get('continue') || cur.searchParams.get('next') || '';
+          let backHost = '';
+          try { backHost = new URL(back).hostname.toLowerCase(); } catch (_) {}
+          const knownBack = backHost === 'labs.google' || backHost.endsWith('.google')
+            || backHost === 'google.com' || backHost.endsWith('.google.com')
+            || backHost === 'youtube.com' || backHost.endsWith('.youtube.com')
+            || backHost === 'runninghub.ai' || backHost.endsWith('.runninghub.ai')
+            || backHost === 'dola.com' || backHost.endsWith('.dola.com');
+          if (!knownBack) {
+            return { manualWait: true, step: '未知应用请求授权（回跳域名 ' + (backHost || '未知') + '），已停下：请手动核对授权对象后点允许，完成后自动继续' };
+          }
+        }
+      } catch (_) {}
       try {
         const sc = document.scrollingElement || document.body;
         if (sc && sc.scrollTo) sc.scrollTo({ top: sc.scrollHeight, behavior: 'instant' });

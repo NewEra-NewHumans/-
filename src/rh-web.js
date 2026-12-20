@@ -24,6 +24,12 @@
       field('132', 'PrimitiveFloat', 'value', Number(d.duration), '时长'),
       field('115', 'ResolutionSelector', 'aspect_ratio', ASPECT_LABEL[d.aspect] || ASPECT_LABEL['9:16'], '比例')];
   }
+  // I20：动态节点白名单。inputNodes 来自服务端描述，只接受已知节点类名/字段名/字段类型，
+  // 未知节点一律不发送（防服务端被篡改时把图片/生成词塞进任意节点或回显任意 fieldValue）；
+  // 白名单外节点被跳过后若关键输入缺失，下面的守卫会退回静态 inputs。
+  const NODE_NAME_OK = new Set(['LoadImage', 'LoadAudio', 'JjkText', 'PrimitiveStringMultiline', 'WanVideoTextEncode', 'ResolutionSelector', 'PrimitiveFloat']);
+  const FIELD_NAME_OK = new Set(['image', 'audio', 'text', 'positive_prompt', 'aspect_ratio', 'megapixels', 'start_index', 'duration', 'value']);
+  const FIELD_TYPE_OK = new Set(['IMAGE', 'AUDIO', 'STRING', 'NUMBER', 'FLOAT', 'INT']);
   // 动态节点自适应：若上游应用作者重新保存工作流导致 nodeId 或节点类名变更，按实时 /api/webapp/detail 的 inputNodes 自动对齐
   function adaptInputs(module, staticInputs, liveNodes, vals) {
     if (!Array.isArray(liveNodes) || !liveNodes.length || !vals) return staticInputs;
@@ -34,6 +40,11 @@
     const mapped = [];
     for (const n of liveNodes) {
       if (!n || !n.nodeId || !n.fieldName) continue;
+      // I20：白名单校验（nodeId 须为数字串；类名/字段名/类型任一不在白名单即跳过该节点）
+      if (!/^\d{1,10}$/.test(String(n.nodeId))) continue;
+      if (n.nodeName && !NODE_NAME_OK.has(n.nodeName)) continue;
+      if (!FIELD_NAME_OK.has(n.fieldName)) continue;
+      if (n.fieldType && !FIELD_TYPE_OK.has(String(n.fieldType).toUpperCase())) continue;
       const desc = String(n.description || n.descriptionCn || '').trim();
       let val = undefined;
       if (n.fieldType === 'IMAGE' || n.nodeName === 'LoadImage' || n.fieldName === 'image') {
@@ -56,7 +67,9 @@
       }
       if (val === undefined) {
         const fb = (staticInputs || []).find(s => String(s.nodeId) === String(n.nodeId) && s.fieldName === n.fieldName);
-        val = fb ? fb.fieldValue : n.fieldValue;
+        // I20：服务端回显的 fieldValue 只接受标量且限长，不透传对象/超长串
+        const raw = fb ? fb.fieldValue : n.fieldValue;
+        val = (typeof raw === 'string' && raw.length <= 2000) || typeof raw === 'number' || typeof raw === 'boolean' ? raw : '';
       }
       mapped.push({
         nodeId: String(n.nodeId),
@@ -199,8 +212,9 @@
     const timer = setTimeout(() => controller.abort(), arg.action === 'upload' ? 300000 : 90000);
     let path = routes[arg.action];
     let fetchSent = false;
+    let uploadQueryAuth = false; // I20：上传鉴权默认只走请求头；被明确拒绝后才退回 query（服务端是否只认 query 待确认）
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 3; attempt++) {
         const headers = Object.assign({ client: 'WEB', 'X-RH-Lang': 'zh-CN', 'User-Language': 'zh_CN' }, teamHdr);
         if (tok) headers.Authorization = 'Bearer ' + tok;
         let body;
@@ -211,8 +225,10 @@
           const chunks = typeof cloneInto === 'function' ? cloneInto([bytes], realm) : [bytes];
           const blobOptions = typeof cloneInto === 'function' ? cloneInto({ type: arg.file.type }, realm) : { type: arg.file.type };
           body.append('image', new realm.Blob(chunks, blobOptions), arg.file.name);
+          // I20：鉴权值放请求头，不进 URL query（query 会进日志/历史/Referer）。
+          // 仅当 header 方式被服务端明确拒绝后，下一轮才退回 query 兼容旧接口。
           const q = new URLSearchParams();
-          for (const key of ['Rh-Comfy-Auth', 'Rh-Identify']) { const value = readAuthKey(key); if (value) { q.set(key, value); headers[key] = value; } }
+          for (const key of ['Rh-Comfy-Auth', 'Rh-Identify']) { const value = readAuthKey(key); if (value) { headers[key] = value; if (uploadQueryAuth) q.set(key, value); } }
           if (q.size) path += '?' + q.toString();
         } else {
           headers['Content-Type'] = 'application/json';
@@ -232,12 +248,17 @@
         const res = await F(path, options);
         // Task identifiers exceed JS's safe integer range. Preserve digit strings before parsing.
         const text = await readLimitedText(res, 20 * 1024 * 1024, 'RunningHub 网页请求'); // I21：JSON 上限 20MB，流式累计超限取消
-        const redact = s => String(s || '').replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]').replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]').replace(/("(?:access_?token|refresh_?token|apiKey|secretKey|sessionToken)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"');
+        // I20：脱敏再补 query 里的鉴权参数，日志/错误里绝不回显带鉴权的完整 URL
+        const redact = s => String(s || '').replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[REDACTED]').replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]').replace(/("(?:access_?token|refresh_?token|apiKey|secretKey|sessionToken)"\s*:\s*")[^"]+"/gi, '$1[REDACTED]"').replace(/([?&](?:Rh-Comfy-Auth|Rh-Identify|access_?token|token|apiKey)=)[^&\s"']+/gi, '$1[REDACTED]');
         const safeText = redact(text);
         const trace = `${env}；${path.split('?')[0]} → HTTP ${res.status}；返回：${safeText.slice(0, 400)}`;
         let j;
         try { j = JSON.parse(text.replace(/("(?:taskId|id|fromId|prompt_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g, '$1"$2"')); }
         catch (_) { return { error: `RunningHub 返回非 JSON（HTTP ${res.status}）`, rejected: res.status >= 400 && res.status < 500, trace }; }
+        // I20：上传 header 鉴权被拒（401/403/412）时退回 query 再试一次（上传本身可安全重发，不创建任务）
+        if (arg.action === 'upload' && !uploadQueryAuth && (res.status === 401 || res.status === 403 || Number(j?.code) === 412 || Number(j?.code) === 403)) {
+          uploadQueryAuth = true; fetchSent = false; continue;
+        }
         // Auto-refresh token once on 412 / 401 (412/401 is an explicit pre-execution auth rejection).
         if ((Number(j?.code) === 412 || res.status === 401) && attempt === 0) {
           const nt = await tryRefreshToken();

@@ -70,17 +70,37 @@
   }
 
   const GOOGLE_SSO_ROOTS = new Set(['google.com', 'youtube.com', 'gmail.com']);
-  function doesTabMatchEntryUrl(tabUrl, entryUrl) {
+  // 安全（C2）：多租户公共后缀黑名单——这些后缀下每个子域是不同租户，跨子域填入等于把密码
+  // 送给陌生人。即使条目显式开启跨子域也不放行，只认精确 hostname。
+  const MULTI_TENANT_SUFFIXES = [
+    'appspot.com', 's3.amazonaws.com', 'blogspot.com', 'github.io', 'gitlab.io',
+    'workers.dev', 'pages.dev', 'trycloudflare.com', 'vercel.app', 'netlify.app',
+    'web.app', 'firebaseapp.com', 'onrender.com', 'ngrok-free.app', 'ngrok.io',
+    'fly.dev', 'railway.app', 'herokuapp.com', 'azurewebsites.net', 'cloudfront.net'
+  ];
+  const hostOf = u => { try { return new URL(String(u || '')).hostname.toLowerCase().replace(/\.+$/, ''); } catch (_) { return ''; } };
+  const isMultiTenantHost = host => MULTI_TENANT_SUFFIXES.some(sfx => host === sfx || host.endsWith('.' + sfx));
+  // 安全（C2）：默认精确 hostname 匹配（www 与裸域视为同一站点，www 子域由裸域所有者控制）。
+  // 跨子域（eTLD+1 宽松匹配）仅两种例外：①已知可信根域 google.com/youtube.com/gmail.com
+  // 之间互通（accounts.google.com 登录后跳 flow.google.com 等现有正常场景）；
+  // ②条目显式开启 allowSubdomainFill（自定义字段 bam_allow_subdomain_fill=1）。
+  // 多租户后缀下任何例外都不生效。旧行为（任意同根域可填）已收紧：子域被接管时不再连带丢密码。
+  function doesTabMatchEntryUrl(tabUrl, entryUrl, opts = {}) {
     // 只允许 https：http 页面上填入的密码可被网络中间人窃听/篡改页面窃取，一律拒绝。
     // 条目 URL 为空时此处仅判断页面是否 https，是否填入由 frame 内弹确认决定（见 fillTab）。
     if (!/^https:\/\//i.test(String(tabUrl || ''))) return false;
     if (!entryUrl) return true;
     if (!/^https:\/\//i.test(String(entryUrl || ''))) return false;
+    const tHost = hostOf(tabUrl), eHost = hostOf(entryUrl);
+    if (!tHost || !eHost) return false;
+    const stripWww = h => h.replace(/^www\./, '');
+    if (stripWww(tHost) === stripWww(eHost)) return true;
+    if (isMultiTenantHost(tHost) || isMultiTenantHost(eHost)) return false;
     const tRoot = getEtldPlusOne(tabUrl);
     const eRoot = getEtldPlusOne(entryUrl);
     if (!tRoot || !eRoot) return false;
-    if (tRoot === eRoot) return true;
     if (GOOGLE_SSO_ROOTS.has(tRoot) && GOOGLE_SSO_ROOTS.has(eRoot)) return true;
+    if (opts.allowSubdomain && tRoot === eRoot) return true;
     return false;
   }
 
@@ -578,7 +598,8 @@
       clearedLegacySecrets: false,
       boundContainerIds: [],
       otpContainerIds: [],
-      autoClearSec: 20
+      autoClearSec: 20,
+      autoLockMinutes: 30 // 安全（C5）：闲置自动锁定分钟数，0=关闭，可经 setAutoLock 配置
     };
     let currentDoc = null;
     let lastLiveContainers = null;
@@ -597,10 +618,57 @@
     let watchBusy = false;
     let saveLock = Promise.resolve();
 
+    // 安全（C5）：闲置自动锁定。解锁/非 state 的 dispatch/getForContainer 活动刷新计时
+    // （state 轮询不刷新，否则 UI 开着就永远不锁）；到期且无正在执行的序列化操作
+    // （保存/迁移等）才锁定，忙时顺延再查，避免任务中途把库锁掉。默认 30 分钟，
+    // cfg.autoLockMinutes 可配（0=关闭，上限 1440）。
+    let lastActivityAt = Date.now();
+    let autoLockTimer = null;
+    let activeOps = 0;
+    const autoLockMs = () => {
+      const m = Number(cfg.autoLockMinutes);
+      return Number.isFinite(m) && m > 0 ? Math.min(1440, m) * 60000 : 0;
+    };
+    function lockNow() {
+      if (!currentDoc) return false;
+      const docToWipe = currentDoc;
+      currentDoc = null;
+      try { K.destroyKdbxDocument ? K.destroyKdbxDocument(docToWipe) : docToWipe.session.destroy(); } catch (_) {}
+      (typeof getGemini === 'function' ? getGemini() : null)?.lockVault?.();
+      (typeof getMuseBridge === 'function' ? getMuseBridge() : null)?.lockVaultSecrets?.();
+      (typeof getGDrive === 'function' ? getGDrive() : null)?.lockVaultSecrets?.();
+      stopExternalWatcher();
+      notifyChanged();
+      return true;
+    }
+    function armAutoLock() {
+      if (autoLockTimer) { clearTimeout(autoLockTimer); autoLockTimer = null; }
+      const ms = autoLockMs();
+      if (!ms || !currentDoc || currentDoc.session.isDestroyed()) return;
+      const wait = Math.max(1000, ms - (Date.now() - lastActivityAt));
+      autoLockTimer = setTimeout(() => {
+        autoLockTimer = null;
+        if (!currentDoc || currentDoc.session.isDestroyed()) return;
+        if (activeOps > 0) { // 有正在运行的保存/迁移任务，顺延 1 分钟再查
+          autoLockTimer = setTimeout(() => { autoLockTimer = null; armAutoLock(); }, 60000);
+          if (typeof autoLockTimer?.unref === 'function') autoLockTimer.unref();
+          return;
+        }
+        if (Date.now() - lastActivityAt >= autoLockMs()) lockNow();
+        else armAutoLock();
+      }, wait);
+      if (typeof autoLockTimer?.unref === 'function') autoLockTimer.unref();
+    }
+    function touchActivity() {
+      lastActivityAt = Date.now();
+      armAutoLock();
+    }
+
     const serializeOp = fn => {
+      activeOps++;
       const next = saveLock.catch(() => {}).then(fn);
       saveLock = next.catch(() => {});
-      return next;
+      return next.finally(() => { activeOps--; touchActivity(); });
     };
 
     const ready = (async () => {
@@ -1634,7 +1702,9 @@
           entries: [],
           unboundAccountCount: 0,
           unboundCount: 0,
-          totpRemaining
+          totpRemaining,
+          autoLockMinutes: Number(cfg.autoLockMinutes) || 0,
+          autoLockAt: 0
         };
       }
 
@@ -1694,7 +1764,10 @@
         entries,
         unboundAccountCount,
         unboundCount: unboundAccountCount,
-        totpRemaining
+        totpRemaining,
+        autoLockMinutes: Number(cfg.autoLockMinutes) || 0,
+        // C5：预计闲置锁定时刻，UI 可显示；0 表示关闭自动锁定。
+        autoLockAt: autoLockMs() ? lastActivityAt + autoLockMs() : 0
       };
     }
 
@@ -1723,6 +1796,7 @@
     // Internal API for Flow / Dola / RunningHub auto-login: reads live 1:1 bound credentials from KeePass
     async function getForContainer(containerId, containerLabel = '') {
       await ready;
+      touchActivity(); // C5：自动登录取凭据算活动，正在跑的登录任务不会被闲置锁定打断
       if (!currentDoc || currentDoc.session.isDestroyed()) return null;
       const dbSnap = K.inspectDatabase(currentDoc);
       const containers = await listContainers();
@@ -1873,8 +1947,19 @@
     async function dispatch(msg = {}) {
       await ready;
       const op = msg.op;
+      // 安全（C5）：除 state 轮询外，任何操作都算活动、刷新闲置锁定计时。
+      if (op !== 'state') touchActivity();
 
       if (op === 'state') {
+        return buildStateSnapshot();
+      }
+
+      if (op === 'setAutoLock') {
+        const m = Number(msg.minutes);
+        if (!Number.isFinite(m) || m < 0 || m > 1440) throw Error('自动锁定时长须为 0~1440 分钟（0=关闭）');
+        cfg.autoLockMinutes = m;
+        await saveCfg();
+        touchActivity();
         return buildStateSnapshot();
       }
 
@@ -1894,6 +1979,10 @@
           const kfBytes = await readKeyfileBytes(msg.keyfilePath || '', msg.keyfileBase64 || '');
           if (!pw && (!kfBytes || !kfBytes.length)) {
             throw Error('请设置 KeePass 主密码');
+          }
+          // 安全（C6）：新建库主密码最小 10 位（纯钥匙文件模式无密码时不查）；旧库解锁不受影响。
+          if (pw && pw.length < 10) {
+            throw Error('KeePass 主密码至少 10 位');
           }
           let targetPath = String(msg.path || '').trim();
           let fileName = String(msg.fileName || '').trim();
@@ -2574,9 +2663,10 @@
         }
 
         const tabs = await api.tabs.query({ cookieStoreId: cid, ...(msg.win != null ? { windowId: msg.win } : {}) }).catch(() => []);
+        const matchOpts = { allowSubdomain: Boolean(entryHit.allowSubdomainFill) };
         let targetTab = entryUrl
-          ? (tabs.find(t => t.active && doesTabMatchEntryUrl(t.url, entryUrl))
-            || tabs.find(t => doesTabMatchEntryUrl(t.url, entryUrl))
+          ? (tabs.find(t => t.active && doesTabMatchEntryUrl(t.url, entryUrl, matchOpts))
+            || tabs.find(t => doesTabMatchEntryUrl(t.url, entryUrl, matchOpts))
             || null)
           : (tabs.find(t => t.active && /^https:\/\//i.test(t.url || '')) || null);
         let openedNewTab = false;
@@ -2629,7 +2719,7 @@
         if (!/^https:\/\//i.test(targetTab?.url || '')) {
           throw Error('目标网页不是 https 地址，为保护凭据安全已拒绝自动填入');
         }
-        if (entryUrl && !doesTabMatchEntryUrl(targetTab.url, entryUrl)) {
+        if (entryUrl && !doesTabMatchEntryUrl(targetTab.url, entryUrl, matchOpts)) {
           throw Error('目标网页已跳转到其他域名，为保护凭据安全已中止自动填入');
         }
 
@@ -2658,18 +2748,17 @@
           if (!openedNewTab && typeof api.webNavigation?.getAllFrames !== 'function') throw err;
         }
 
-        // Only if main frame (frameId: 0) found nothing, check same-eTLD+1 https: child iframes (blocks cross-origin ad iframes!)
+        // 安全（C2）：子 frame 同样走精确域名匹配（与主 frame 同 host，或命中条目匹配规则），
+        // 不再按 eTLD+1 放行同根域任意子 frame（广告/第三方 iframe 串域）。
         // 主 frame 已被域名校验拦截或用户在确认框点了取消时，不再转去子 frame 填入，避免绕过拦截/取消。
         if (!fillRes.filledUser && !fillRes.filledPass && !fillRes.filledTotp && !fillRes.blocked && !fillRes.cancelled && typeof api.webNavigation?.getAllFrames === 'function') {
-          const allowedRoots = new Set(
-            [getEtldPlusOne(targetTab?.url || ''), getEtldPlusOne(entryUrl)].filter(Boolean)
-          );
-          if (allowedRoots.size > 0) {
+          {
             const allFrames = await api.webNavigation.getAllFrames({ tabId: targetTab.id }).catch(() => []);
             for (const f of (allFrames || [])) {
               if (!f || !(f.frameId > 0) || !/^https:\/\//i.test(f.url || '')) continue;
-              const fRoot = getEtldPlusOne(f.url);
-              if (!fRoot || !allowedRoots.has(fRoot)) continue;
+              const fHost = hostOf(f.url);
+              const sameAsMain = fHost && fHost === targetHostname.toLowerCase();
+              if (!sameAsMain && !(entryUrl && doesTabMatchEntryUrl(f.url, entryUrl, matchOpts))) continue;
               let frameHostname = '';
               try { frameHostname = new URL(f.url).hostname; } catch (_) { continue; }
               const subOut = await api.tabs.executeScript(targetTab.id, { frameId: f.frameId, code: buildScriptCode(frameHostname) }).catch(() => null);

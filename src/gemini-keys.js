@@ -27,9 +27,22 @@
 
   function createGemini(api, opts = {}) {
     let data = { keys: {}, model: MODEL, rrSeq: 0 };
-    const loaded = api.storage.local.get(STORE).then(x => {
+    const loaded = api.storage.local.get(STORE).then(async x => {
       if (x && x[STORE] && x[STORE].keys) {
         data = Object.assign({ rrSeq: 0 }, x[STORE], { model: MODEL });
+        // 安全（C7）：旧版本明文 Key 加载时立即回写加密，不让明文永久躺在 storage。
+        // vault 锁定时 migrateValue 原样返回，解锁后下次读取（readKey）再补迁。
+        try {
+          await V.ready;
+          let migrated = 0;
+          for (const r of Object.values(data.keys)) {
+            if (r && r.key && !r.inVault && typeof V.migrateValue === 'function') {
+              const m = await V.migrateValue(r.key);
+              if (m.migrated) { r.key = m.value; migrated++; }
+            }
+          }
+          if (migrated) await save();
+        } catch (_) {}
       }
     }).catch(() => {});
     const save = () => api.storage.local.set({ [STORE]: data }).catch(() => {});
@@ -45,6 +58,11 @@
       if (r?.inVault) {
         if (!vaultHooks.isUnlocked()) throw Error('已锁定：请先在控制台输入主密码解锁密码库');
         throw Error('密码库中未找到对应的 Gemini API Key');
+      }
+      // 安全（C7）：读到旧明文 Key 当场回写加密（加载时 vault 锁定漏迁的在此补上）。
+      if (r?.key && typeof V.migrateValue === 'function' && !V.isSealed(r.key)) {
+        const m = await V.migrateValue(r.key).catch(() => null);
+        if (m?.migrated) { r.key = m.value; await save(); }
       }
       return V.dec(r?.key);
     };

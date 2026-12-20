@@ -288,7 +288,7 @@
     } catch (_) { return false; }
   }
 
-  function pwDialog({ title, help, confirm, okText, withFile, optionalPwOnPlainCk, run }) {
+  function pwDialog({ title, help, confirm, okText, withFile, optionalPwOnPlainCk, minPw = 6, run }) {
     const mask = el('div', 'ask-mask'), box = el('div', 'ask-box cfg-box'), row = el('div', 'ask-row');
     let impClosed = false;
     const onImpKey = e => {
@@ -302,7 +302,7 @@
       mask.remove();
     };
     const field = (label, input) => { const f = el('label', 'field'); f.append(el('span', '', label), input); return f; };
-    const pw = el('input'); pw.type = 'password'; pw.autocomplete = 'new-password'; pw.placeholder = '至少 6 位';
+    const pw = el('input'); pw.type = 'password'; pw.autocomplete = 'new-password'; pw.placeholder = `至少 ${minPw} 位`;
     const pw2 = el('input'); pw2.type = 'password'; pw2.autocomplete = 'new-password'; pw2.placeholder = '再输入一次';
     const pwField = field('密码', pw), pw2Field = confirm ? field('确认密码', pw2) : null;
     let fileText = '';
@@ -321,7 +321,7 @@
     const ok = Tk.btn(okText, async () => {
       if (withFile && !fileText) return toast('请先选择配置文件', true);
       const plainCk = optionalPwOnPlainCk && isPlainCkJson(fileText);
-      if (!plainCk && pw.value.length < 6) return toast('密码至少 6 位', true);
+      if (!plainCk && pw.value.length < minPw) return toast(`密码至少 ${minPw} 位`, true);
       if (!plainCk && confirm && pw.value !== pw2.value) return toast('两次输入的密码不一样', true);
       ok.disabled = true; ok.textContent = '处理中…';
       try { await run(pw.value, fileText, plainCk); close(); } catch (e) { toast(e.message || String(e), true); ok.disabled = false; ok.textContent = okText; }
@@ -337,8 +337,12 @@
   const backup = async msg => { const r = await (Tk.sendBg ? Tk.sendBg({ type: 'bam.backup', ...msg }) : browser.runtime.sendMessage({ type: 'bam.backup', ...msg })); if (!r?.ok) throw Error(r?.error || '后台没有响应'); return r.data; };
   async function exportDialog() {
     if (Tk.ensureVaultUnlocked && !(await Tk.ensureVaultUnlocked())) return;
-    pwDialog({ title: '导出配置', help: '把全部账号（含登录状态 CK、密码、Gemini Key）导出成一个加密文件，换电脑后导入即可。没有密码打不开这个文件，请记好密码。', confirm: true, okText: '导出',
-      run: async pw => { const r = await backup({ op: 'export', password: pw }); toast(`已导出 ${r.accounts} 个账号`); } });
+    // 安全（C9）：导出密码至少 12 位；完成提示明示 cookie 范围与跳过数。
+    pwDialog({ title: '导出配置', help: '把全部账号（含密码、Gemini Key 与 Google/YouTube/Flow/RunningHub/Dola 登录状态 CK）导出成一个加密文件，换电脑后导入即可；白名单外站点会话不导出。没有密码打不开这个文件，密码至少 12 位，请记好。', confirm: true, okText: '导出', minPw: 12,
+      run: async pw => {
+        const r = await backup({ op: 'export', password: pw });
+        toast(`已导出 ${r.accounts} 个账号` + (r.skippedCookies ? `（跳过白名单外 cookie ${r.skippedCookies} 条）` : '') + (r.scopeNote ? `。${r.scopeNote}` : ''));
+      } });
   }
   async function importConfigDialog() {
     if (Tk.ensureVaultUnlocked && !(await Tk.ensureVaultUnlocked())) return;

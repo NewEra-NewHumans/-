@@ -55,6 +55,19 @@
     return 'fbk_' + hex;
   }
 
+  // 安全修复（L3 三把密钥拆分）：独立 MCP 密钥，前缀 fbmcp_ 与 owner/bridge 的 fbk_
+  // 区分；只进连接码/连接 URL，Worker 端仅认 /mcp 路由。
+  function generateMcpApiKey() {
+    const bytes = new Uint8Array(24);
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+      throw Error('当前环境无安全随机源（crypto.getRandomValues），拒绝生成密钥');
+    }
+    crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return 'fbmcp_' + hex;
+  }
+
   function maskApiKey(raw) {
     const s = String(raw || '').trim();
     if (!s) return '';
@@ -70,8 +83,13 @@
       museToken: '',
       defaultDeliveryMode: 'cloud', // 'cloud' | 'both' | 'local'
       storeInMuseServer: true,
-      autoUpdate: true,
-      updateFeedUrl: DEFAULT_UPDATE_FEED_URL
+      // 安全修复（L4）：自动热装默认关。存量用户已显式开启（cfg 里存了 true）的保留，
+      // 从未设置过的走此默认值 false；手动检查更新不受影响。
+      autoUpdate: false,
+      updateFeedUrl: DEFAULT_UPDATE_FEED_URL,
+      // 安全修复（L4）：发布方 Ed25519 公钥（base64，raw 32 字节或 SPKI），用户自行填入，
+      // 代码不硬编码任何公钥/私钥。未填时仅 SHA-256 校验，界面明示未启用签名校验。
+      updatePublicKey: ''
     };
   }
 
@@ -97,7 +115,7 @@
     let startupUpdateTimer = null;
     let periodicUpdateTimer = null;
     let applyInFlight = null;
-    let unlockedSecrets = { bridgeSecret: '', museToken: '' };
+    let unlockedSecrets = { bridgeSecret: '', museToken: '', mcpApiKey: '' };
     let vaultHooks = { isConfigured: () => false, isUnlocked: () => false, onMutate: null };
     let runtimeState = {
       connected: false,
@@ -135,9 +153,10 @@
 
     if (typeof V.onRekey === 'function') {
       V.onRekey(async t => {
-        if (!cfg.bridgeSecret && !cfg.museToken) return;
+        if (!cfg.bridgeSecret && !cfg.museToken && !cfg.mcpApiKey) return;
         if (cfg.bridgeSecret) cfg.bridgeSecret = await t(cfg.bridgeSecret);
         if (cfg.museToken) cfg.museToken = await t(cfg.museToken);
+        if (cfg.mcpApiKey) cfg.mcpApiKey = await t(cfg.mcpApiKey);
         await DB.set(KV_MUSE_CFG, cfg);
       });
     }
@@ -162,10 +181,12 @@
     }
 
     async function getSecrets() {
-      if (unlockedSecrets.bridgeSecret || unlockedSecrets.museToken) {
+      if (unlockedSecrets.bridgeSecret || unlockedSecrets.museToken || unlockedSecrets.mcpApiKey) {
         return {
           bridgeSecret: unlockedSecrets.bridgeSecret || unlockedSecrets.museToken,
-          museToken: unlockedSecrets.museToken || unlockedSecrets.bridgeSecret
+          museToken: unlockedSecrets.museToken || unlockedSecrets.bridgeSecret,
+          // 安全修复（L3）：MCP 密钥独立，不与 owner/bridge 互作回退。
+          mcpApiKey: unlockedSecrets.mcpApiKey || ''
         };
       }
       if (cfg.inVault || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked()) || V.isLocked()) {
@@ -173,7 +194,21 @@
       }
       const bridgeSecret = cfg.bridgeSecret ? await V.dec(cfg.bridgeSecret) : '';
       const museToken = cfg.museToken ? await V.dec(cfg.museToken) : '';
-      return { bridgeSecret, museToken };
+      const mcpApiKey = cfg.mcpApiKey ? await V.dec(cfg.mcpApiKey) : '';
+      return { bridgeSecret, museToken, mcpApiKey };
+    }
+
+    // 安全修复（L3）：确保独立 MCP 密钥存在。存量用户首次升级时本地生成，
+    // 但 Worker bindings 里还没有它，必须重新部署网关才生效（标记待部署并明示）；
+    // 在此之前旧连接码（内含 owner 密钥）应视为已泄露面，部署后立即失效需重新复制。
+    async function ensureMcpApiKey() {
+      const sec = await getSecrets().catch(() => null);
+      if (sec?.mcpApiKey) return sec.mcpApiKey;
+      if (V.isLocked() || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked())) return '';
+      const fresh = generateMcpApiKey();
+      await saveConfig({ mcpApiKey: fresh, mcpKeyPendingRedeploy: true });
+      log('warn', '已生成独立 MCP 连接密钥：请重新部署私人云网关使其生效，部署后旧连接码失效，请重新复制连接码');
+      return fresh;
     }
 
     async function refreshKeyMask() {
@@ -213,8 +248,18 @@
         hasMuseToken: !!(cfg.museToken || cfg.inVault || unlockedSecrets.museToken),
         defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
         storeInMuseServer: cfg.storeInMuseServer !== false,
-        autoUpdate: cfg.autoUpdate !== false,
+        autoUpdate: cfg.autoUpdate === true,
         updateFeedUrl: cfg.updateFeedUrl || DEFAULT_UPDATE_FEED_URL,
+        // 安全修复（L3/L4）：界面明示 MCP 密钥待部署与签名校验状态。
+        hasMcpApiKey: !!(cfg.mcpApiKey || unlockedSecrets.mcpApiKey),
+        mcpKeyPendingRedeploy: !!cfg.mcpKeyPendingRedeploy,
+        mcpKeyWarning: cfg.mcpKeyPendingRedeploy
+          ? '独立 MCP 连接密钥尚未写入网关：请点「一键部署/更新网关」重新部署，部署后旧连接码（旧版含主密钥）立即失效，请重新复制连接码给 AI 客户端。'
+          : '',
+        updatePublicKeySet: !!String(cfg.updatePublicKey || '').trim(),
+        updateSignatureNote: String(cfg.updatePublicKey || '').trim()
+          ? '已启用 Ed25519 签名校验：更新包须带发布方签名（对 SHA-256 十六进制串签名，base64），验签失败拒绝安装。'
+          : '未启用签名校验：当前仅 SHA-256 校验（哈希与包同源下发）。可在设置填入发布方 Ed25519 公钥（base64）启用验签。',
         // 安全修复（L9）：重置密钥后旧密钥在重新部署网关前仍有效，界面据此明示。
         keyResetPendingRedeploy: !!cfg.keyResetPendingRedeploy,
         keyResetWarning: cfg.keyResetPendingRedeploy
@@ -238,6 +283,19 @@
       }
       if (patch.storeInMuseServer !== undefined) next.storeInMuseServer = !!patch.storeInMuseServer;
       if (patch.keyResetPendingRedeploy !== undefined) next.keyResetPendingRedeploy = !!patch.keyResetPendingRedeploy;
+      if (patch.mcpKeyPendingRedeploy !== undefined) next.mcpKeyPendingRedeploy = !!patch.mcpKeyPendingRedeploy;
+      // 安全修复（L4）：保存发布公钥时校验 base64 与长度（raw 32B 或 SPKI 约 44B）。
+      if (patch.updatePublicKey !== undefined) {
+        const pk = String(patch.updatePublicKey || '').trim();
+        if (pk) {
+          let decoded = null;
+          try { decoded = atob(pk.replace(/-/g, '+').replace(/_/g, '/')); } catch (_) {}
+          if (!decoded || (decoded.length !== 32 && decoded.length !== 44)) {
+            throw Error('Ed25519 公钥格式无效：请填 base64 编码的 raw 32 字节或 SPKI 公钥');
+          }
+        }
+        next.updatePublicKey = pk;
+      }
       if (patch.autoUpdate !== undefined) next.autoUpdate = !!patch.autoUpdate;
       if (patch.updateFeedUrl !== undefined) {
         const rawFeed = String(patch.updateFeedUrl || '').trim();
@@ -254,6 +312,7 @@
       let touchedSecret = false;
       let nextBridgePlain = unlockedSecrets.bridgeSecret;
       let nextMusePlain = unlockedSecrets.museToken;
+      let nextMcpPlain = unlockedSecrets.mcpApiKey;
 
       if (patch.apiKey !== undefined && patch.apiKey !== '***') {
         if (useVault && !vaultHooks.isUnlocked()) throw Error('主密码未解锁，请先在控制台解锁密码库');
@@ -301,8 +360,21 @@
           next.museToken = cleanTok ? await V.enc(cleanTok) : '';
         }
       }
+      // 安全修复（L3）：MCP 密钥与 owner/bridge 分开保存（同走 vault 加密）。
+      if (patch.mcpApiKey !== undefined && patch.mcpApiKey !== '***') {
+        if (useVault && !vaultHooks.isUnlocked()) throw Error('主密码未解锁，请先在控制台解锁密码库');
+        const cleanMcp = String(patch.mcpApiKey || '').trim();
+        nextMcpPlain = cleanMcp;
+        touchedSecret = true;
+        if (useVault) {
+          next.inVault = !!(cleanMcp || nextBridgePlain || nextMusePlain);
+          next.mcpApiKey = '';
+        } else {
+          next.mcpApiKey = cleanMcp ? await V.enc(cleanMcp) : '';
+        }
+      }
       if (touchedSecret) {
-        unlockedSecrets = { bridgeSecret: nextBridgePlain || '', museToken: nextMusePlain || '' };
+        unlockedSecrets = { bridgeSecret: nextBridgePlain || '', museToken: nextMusePlain || '', mcpApiKey: nextMcpPlain || '' };
       }
       if (next.workerUrl && (next.bridgeSecret || next.inVault || unlockedSecrets.bridgeSecret) && patch.enabled === undefined) {
         next.enabled = true;
@@ -318,8 +390,8 @@
       if (!cfg.enabled) runtimeState.connected = false;
       await DB.set(KV_MUSE_CFG, cfg);
       if (useVault && vaultHooks.isUnlocked() && (touchedSecret || (workerUrlChanged && cfg.inVault))) {
-        const curSec = await getSecrets().catch(() => ({ bridgeSecret: '', museToken: '' }));
-        if (curSec.bridgeSecret || curSec.museToken) {
+        const curSec = await getSecrets().catch(() => ({ bridgeSecret: '', museToken: '', mcpApiKey: '' }));
+        if (curSec.bridgeSecret || curSec.museToken || curSec.mcpApiKey) {
           await vaultHooks.onMutate?.({ workerUrl: cfg.workerUrl || '', ...curSec });
         }
       }
@@ -391,6 +463,8 @@
         } catch (_) {}
         if (hasAnySecret()) {
           await refreshKeyMask();
+          // 安全修复（L3）：存量用户补生成独立 MCP 密钥（待重新部署生效）。
+          await ensureMcpApiKey().catch(() => '');
           return true;
         }
 
@@ -401,6 +475,8 @@
           workerUrl: normalizeWorkerBase(cfg.workerUrl),
           bridgeSecret: freshKey,
           museToken: freshKey,
+          // 安全修复（L3）：新装即生成独立 MCP 密钥，连接码永不含 owner 密钥。
+          mcpApiKey: generateMcpApiKey(),
           defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
           storeInMuseServer: true
         });
@@ -419,18 +495,32 @@
       }
       const base = normalizeWorkerBase(cfg.workerUrl);
       if (!base) throw Error('尚未部署私人云网关，请先点击「一键部署私人云」');
-      const { bridgeSecret, museToken } = await getSecrets();
-      const apiKey = museToken || bridgeSecret;
-      if (!apiKey) throw Error('API 密钥尚未生成，请稍候重试');
-      cachedKeyMask = maskApiKey(apiKey);
+      // 安全修复（L3/L8）：连接码/连接 URL 只含独立 MCP 密钥（受限：仅 /mcp 路由），
+      // owner/bridge 密钥永不出现在连接码与 URL 里。
+      let { mcpApiKey } = await getSecrets();
+      if (!mcpApiKey) mcpApiKey = await ensureMcpApiKey();
+      if (!mcpApiKey) throw Error('MCP 连接密钥尚未生成（主密码未解锁？），请解锁后重试');
       return {
         mcpUrl: `${base}/mcp`,
-        singleUrl: `${base}/u/${encodeURIComponent(apiKey)}/mcp`,
+        singleUrl: `${base}/u/${encodeURIComponent(mcpApiKey)}/mcp`,
         openApiUrl: `${base}/openapi.json`,
-        apiKey,
+        apiKey: mcpApiKey,
+        mcpApiKey,
+        mcpKeyPendingRedeploy: !!cfg.mcpKeyPendingRedeploy,
         workerUrl: base,
         isDefaultGateway: false
       };
+    }
+
+    // 内部专用（不经 dispatch 暴露给界面）：VideoKit 云中控等 owner 接口取 owner 密钥。
+    async function getOwnerCredentials() {
+      await loaded;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) return null;
+      const { bridgeSecret, museToken } = await getSecrets();
+      const apiKey = museToken || bridgeSecret;
+      if (!apiKey) return null;
+      return { workerUrl: base, apiKey };
     }
 
     async function getConnectorPrompt() {
@@ -440,7 +530,7 @@
         `名称：火狐多账户管理`,
         `协议：Streamable HTTP`,
         `URL：${creds.mcpUrl}`,
-        `Bearer 密钥：${creds.apiKey}`,
+        `Bearer 密钥（独立 MCP 连接密钥，仅限 MCP 工具）：${creds.apiKey}`,
         ``,
         `【AI 调度说明】提交 Colab / RunningHub 的 H3 任务（multi 多参考 / mv 数字人）时，H3 生成词优化（opt: true）默认已自动开启，无需询问是否开启优化，除非我明确要求原样锁定提示词不优化才传 opt: false。`
       ].join('\n');
@@ -468,6 +558,9 @@
         workerUrl: targetUrl,
         bridgeSecret: freshKey,
         museToken: freshKey,
+        // 安全修复（L3）：重置主密钥时一并轮换 MCP 密钥，旧连接码随重新部署失效。
+        mcpApiKey: generateMcpApiKey(),
+        mcpKeyPendingRedeploy: !!targetUrl,
         keyResetPendingRedeploy: !!targetUrl
       });
       return {
@@ -477,7 +570,24 @@
         needsRedeploy: !!targetUrl,
         oldKeyRevoked: !targetUrl,
         warning: targetUrl
-          ? '旧密钥与旧 OAuth 授权在重新部署私人云网关前仍然有效，请立即点「一键部署/更新网关」；部署完成后旧密钥失效。'
+          ? '旧密钥、旧连接码与旧 OAuth 授权在重新部署私人云网关前仍然有效，请立即点「一键部署/更新网关」；部署完成后旧凭据失效，请重新复制连接码。'
+          : ''
+      };
+    }
+
+    // 安全修复（L3）：独立重置 MCP 连接密钥（可单独撤销，不影响 owner/bridge）。
+    // 新密钥写入 Worker bindings 后才生效，旧连接码随重新部署失效。
+    async function resetMcpKey() {
+      await loaded;
+      const fresh = generateMcpApiKey();
+      const state = await saveConfig({ mcpApiKey: fresh, mcpKeyPendingRedeploy: !!cfg.workerUrl });
+      log('warn', '已重置 MCP 连接密钥：重新部署网关后旧连接码失效，请重新复制连接码');
+      return {
+        state,
+        mcpApiKey: fresh,
+        needsRedeploy: !!cfg.workerUrl,
+        warning: cfg.workerUrl
+          ? '旧连接码在重新部署私人云网关前仍然有效；部署完成后旧连接码失效，请重新复制新连接码给 AI 客户端。'
           : ''
       };
     }
@@ -606,7 +716,7 @@
           Authorization: `Bearer ${bridgeSecret}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.4' }),
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.5' }),
         signal: AbortSignal.timeout(12000)
       });
       let r;
@@ -674,7 +784,7 @@
     async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
       await loaded;
       await ensureHostBootstrap({ refreshSha: true });
-      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.4';
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.5';
       const candidates = [];
       let lastCheckErr = null;
       const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
@@ -788,25 +898,77 @@
         currentVersion,
         latest,
         hasUpdate,
-        autoUpdate: cfg.autoUpdate !== false
+        autoUpdate: cfg.autoUpdate === true
       };
       if (hasUpdate) {
         const tag = latest.isHotfixPatch ? `同版本热修复补丁 v${latest.version}` : `新版本 v${latest.version}`;
         log('info', `发现云端${tag}（当前 v${currentVersion}）：${latest.filename || ''}`);
-        if (autoApply && cfg.autoUpdate !== false && hostInstanceMode !== 'test') {
-          void applySoftwareUpdate({ waitUntilIdle: true }).catch(err => {
-            log('warn', '后台无感热更新暂未应用：' + (err?.message || err));
-          });
+        // 安全修复（L4）：热装前必须用户确认。自动检查只标记待确认并通知界面，
+        // 不再后台无感安装；用户在设置页点「应用更新」才真正热装。
+        runtimeState.softwareUpdate.pendingConfirm = true;
+        if (autoApply && hostInstanceMode !== 'test') {
+          log('warn', `发现${tag}，已暂停自动安装：请在「设置 → 软件更新」确认后手动应用（当前${cfg.autoUpdate === true ? '已开启自动检查' : '自动更新默认关'}）`);
+          notify();
         }
       }
       notify();
       return { ok: true, currentVersion, latest, hasUpdate };
     }
 
-    async function applySoftwareUpdate({ waitUntilIdle = false } = {}) {
+    // 安全修复（L4）Ed25519 验签：签名对象为更新包 SHA-256 的小写十六进制串
+    // （UTF-8 字节），签名 base64。链条：验签绑定 sha256 → 本机 helper/下载校验
+    // 包字节与 sha256 一致。配了公钥则 feed 必须带签名且验过才许安装；
+    // 未配公钥维持 SHA 校验（界面已明示未启用签名校验）。
+    async function verifyUpdateSignature(latest) {
+      const pubB64 = String(cfg.updatePublicKey || '').trim();
+      if (!pubB64) return { verified: false, note: '未启用签名校验（未配置发布公钥）' };
+      const sigB64 = String(latest?.signature || '').trim();
+      if (!sigB64) throw Error('已配置发布公钥，但更新源未提供 Ed25519 签名，已拒绝安装');
+      const shaHex = String(latest?.sha256 || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(shaHex)) throw Error('更新包缺少有效 SHA-256，无法验签，已拒绝安装');
+      const b64ToBytes = (b64) => {
+        const bin = atob(String(b64).replace(/-/g, '+').replace(/_/g, '/'));
+        const out = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+        return out;
+      };
+      let pubBytes, sigBytes;
+      try { pubBytes = b64ToBytes(pubB64); sigBytes = b64ToBytes(sigB64); }
+      catch (_) { throw Error('发布公钥或更新签名不是有效 base64，已拒绝安装'); }
+      if (sigBytes.length !== 64) throw Error('更新签名长度无效（Ed25519 签名应为 64 字节），已拒绝安装');
+      // 特性检测：Firefox WebCrypto Ed25519 支持不确定时明确报错，不静默跳过验签。
+      let key = null;
+      let lastErr = null;
+      for (const fmt of (pubBytes.length === 32 ? ['raw'] : ['spki'])) {
+        try {
+          key = await crypto.subtle.importKey(fmt, pubBytes, { name: 'Ed25519' }, false, ['verify']);
+          break;
+        } catch (err) { lastErr = err; }
+      }
+      if (!key) {
+        throw Error('当前 Firefox 不支持 WebCrypto Ed25519 验签（' + (lastErr?.message || lastErr || 'importKey 失败') + '），已拒绝安装；请升级 Firefox 或移除公钥改走手动下载核对');
+      }
+      let ok = false;
+      try {
+        ok = await crypto.subtle.verify({ name: 'Ed25519' }, key, sigBytes, new TextEncoder().encode(shaHex));
+      } catch (err) {
+        throw Error('Ed25519 验签执行失败（' + (err?.message || err) + '），已拒绝安装');
+      }
+      if (!ok) throw Error('Ed25519 签名校验失败，更新包可能被篡改，已拒绝安装');
+      return { verified: true, note: 'Ed25519 签名校验通过' };
+    }
+
+    async function applySoftwareUpdate({ waitUntilIdle = false, confirmed = false } = {}) {
       if (applyInFlight) return applyInFlight;
       applyInFlight = (async () => {
-        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.4';
+        // 安全修复（L4）：未经用户确认不热装，只标记待确认。
+        if (!confirmed) {
+          runtimeState.softwareUpdate = { ...(runtimeState.softwareUpdate || {}), pendingConfirm: true };
+          log('warn', '热更新等待用户确认：请在「设置 → 软件更新」点「应用更新」');
+          notify();
+          return { ok: false, skipped: true, reason: 'pending_confirm' };
+        }
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.5';
         const chk = runtimeState.softwareUpdate?.latest
           ? runtimeState.softwareUpdate
           : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
@@ -818,6 +980,8 @@
         if (!latest.sha256 || !/^[0-9a-f]{64}$/i.test(String(latest.sha256))) {
           throw Error('云端更新包缺少有效的 SHA-256 签名校验值，已拒绝热更新');
         }
+        const sigCheck = await verifyUpdateSignature(latest);
+        log('info', '更新包签名状态：' + sigCheck.note);
         if (!isSafeUpdateDownloadUrl(latest.downloadUrl)) {
           throw Error('安全限制：热更新包下载地址必须使用 HTTPS 加密连接');
         }
@@ -890,6 +1054,7 @@
           runtimeState.softwareUpdate = {
             ...(runtimeState.softwareUpdate || {}),
             applying: false,
+            pendingConfirm: false,
             hasUpdate: false,
             appliedVersion: data.version || latest.version,
             appliedAt: Date.now(),
@@ -920,6 +1085,8 @@
       if (!latest.sha256 || !/^[0-9a-f]{64}$/i.test(String(latest.sha256))) {
         throw Error('云端更新包缺少有效的 SHA-256 签名校验值，已拒绝下载');
       }
+      const sigCheck = await verifyUpdateSignature(latest);
+      log('info', '更新包签名状态：' + sigCheck.note);
       const workerBase = safeWorkerBase(cfg.workerUrl);
       const dlUrl = latest.downloadUrl || (workerBase ? `${workerBase}/api/v1/software-update/download` : '');
       if (!isSafeUpdateDownloadUrl(dlUrl)) {
@@ -975,11 +1142,11 @@
       return { ok: true, version: latest.version, filename, sha256: actualSha, size: buf.byteLength };
     }
 
-    async function publishSoftwareUpdate({ version, filename, notes = '', dataBase64, isPublic = true } = {}) {
+    async function publishSoftwareUpdate({ version, filename, notes = '', dataBase64, isPublic = true, signature = '' } = {}) {
       await loaded;
       if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
       const ver = String(version || '').trim();
-      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.4）');
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.5）');
       const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
       if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
       // 安全修复（I19）：base64 解码前先按长度估算拦截超大包（上限 64 MiB）。
@@ -1004,7 +1171,9 @@
           'X-Update-Filename': encodeURIComponent((String(filename || `flow-ext-${ver}.xpi`).split(/[\\/]/).pop() || `flow-ext-${ver}.xpi`).replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 120)),
           'X-Update-Sha256': sha256,
           'X-Update-Notes': encodeURIComponent(String(notes || '')),
-          'X-Update-Public': isPublic === false ? '0' : '1'
+          'X-Update-Public': isPublic === false ? '0' : '1',
+          // 安全修复（L4）：发布方离线 Ed25519 签名（对 sha256 十六进制串，base64）透传存储。
+          ...(String(signature || '').trim() ? { 'X-Update-Signature': String(signature).trim() } : {})
         },
         body: bytes,
         signal: AbortSignal.timeout(120000)
@@ -1016,13 +1185,13 @@
         }
         throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
       }
-      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.4';
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.5';
       runtimeState.softwareUpdate = {
         checkedAt: Date.now(),
         currentVersion: curVer,
         latest: data.manifest ? { ...data.manifest, downloadUrl: `${base}/release/download` } : null,
         hasUpdate: compareVersions(data.manifest?.version, curVer) > 0,
-        autoUpdate: cfg.autoUpdate !== false
+        autoUpdate: cfg.autoUpdate === true
       };
       notify();
       log('info', `已发布云端软件更新包 v${ver}（${data.storageBackend || 'do-sqlite'}，${Math.round(bytes.byteLength / 1024)} KB）`);
@@ -1167,7 +1336,7 @@
           if (!base) break;
           const { bridgeSecret } = await getSecrets();
           await refreshKeyMask();
-          const version = api.runtime?.getManifest?.()?.version || '1.6.9.4';
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.5';
 
           // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
           if (!runtimeState.connected) {
@@ -1443,6 +1612,10 @@
         const curSecrets = await getSecrets().catch(() => ({}));
         const existingKey = String(curSecrets.museToken || curSecrets.bridgeSecret || '').trim();
         const freshKey = /^fbk_[A-Za-z0-9_-]{12,}$/.test(existingKey) ? existingKey : generateDeviceApiKey();
+        // 安全修复（L3）：部署时把独立 MCP 密钥写入 bindings（真拆分，非派生令牌）。
+        const mcpKey = /^fbmcp_[0-9a-f]{32,}$/i.test(String(curSecrets.mcpApiKey || '').trim())
+          ? String(curSecrets.mcpApiKey).trim()
+          : generateMcpApiKey();
         const jwtSecret = generateDeviceApiKey() + generateDeviceApiKey().slice(4);
         const metadata = {
           main_module: 'worker.js',
@@ -1452,6 +1625,8 @@
             { type: 'secret_text', name: 'MUSE_API_TOKEN', text: freshKey },
             { type: 'secret_text', name: 'BRIDGE_SECRET', text: freshKey },
             { type: 'secret_text', name: 'OAUTH_SIGNING_SECRET', text: jwtSecret },
+            // 安全修复（L3）：独立 MCP 密钥绑定，Worker 认它仅限 /mcp 路由。
+            { type: 'secret_text', name: 'MCP_API_KEY', text: mcpKey },
             // 安全修复（L2）：一键部署的是单租户私人网关，写入 SINGLE_TENANT_ONLY=1，
             // Worker 只认 bindings 里的主密钥，拒绝任意自造 fbk_* 密钥开新房间。
             // 注意：已部署的旧网关需重新部署一次才会带上该绑定并生效。
@@ -1501,8 +1676,10 @@
           workerUrl,
           bridgeSecret: freshKey,
           museToken: freshKey,
+          mcpApiKey: mcpKey,
           // 安全修复（L9）：部署已把新密钥写入 bindings，旧密钥/OAuth 授权失效，清待办标记。
           keyResetPendingRedeploy: false,
+          mcpKeyPendingRedeploy: false,
           defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
           storeInMuseServer: true
         });
@@ -1757,13 +1934,15 @@
       }
       if (op === 'credentials') return getCredentials();
       if (op === 'resetKey') return resetKey(msg.workerUrl);
+      if (op === 'resetMcpKey') return resetMcpKey();
       if (op === 'saveConfig') return saveConfig(msg.config || msg);
       if (op === 'test') return testConnection();
       if (op === 'connectorPrompt') return getConnectorPrompt();
       if (op === 'provisionCloudflare') return provisionCloudflare(msg);
       if (op === 'deployWithApiToken') return deployWorkerWithToken({ token: msg.apiToken || msg.token, accountId: msg.accountId, workerName: msg.workerName });
       if (op === 'checkSoftwareUpdate') return checkSoftwareUpdate({ quiet: !!msg.quiet, autoApply: !!msg.autoApply });
-      if (op === 'applySoftwareUpdate') return applySoftwareUpdate({ waitUntilIdle: !!msg.waitUntilIdle });
+      // 安全修复（L4）：界面手动点「应用更新」即用户确认；自动路径不经此入口。
+      if (op === 'applySoftwareUpdate') return applySoftwareUpdate({ waitUntilIdle: !!msg.waitUntilIdle, confirmed: true });
       if (op === 'downloadSoftwareUpdate') return downloadSoftwareUpdate();
       if (op === 'publishSoftwareUpdate') return publishSoftwareUpdate(msg);
       throw Error('未知的远程 MCP 云桥接指令：' + op);
@@ -1778,13 +1957,13 @@
         }
         if (startupUpdateTimer) clearTimeout(startupUpdateTimer);
         startupUpdateTimer = setTimeout(() => {
-          if (!stopped) void checkSoftwareUpdate({ quiet: true, autoApply: cfg.autoUpdate !== false }).catch(() => {});
+          if (!stopped) void checkSoftwareUpdate({ quiet: true, autoApply: cfg.autoUpdate === true }).catch(() => {});
         }, 10000);
         if (startupUpdateTimer && typeof startupUpdateTimer.unref === 'function') startupUpdateTimer.unref();
 
         if (periodicUpdateTimer) clearInterval(periodicUpdateTimer);
         periodicUpdateTimer = setInterval(() => {
-          if (!stopped && cfg.autoUpdate !== false) {
+          if (!stopped && cfg.autoUpdate === true) {
             void checkSoftwareUpdate({ quiet: true, autoApply: true }).catch(() => {});
           }
         }, 4 * 3600 * 1000);
@@ -1812,23 +1991,25 @@
       if (V.isLocked()) return null;
       const bridgeSecret = cfg.bridgeSecret ? await V.dec(cfg.bridgeSecret).catch(() => '') : unlockedSecrets.bridgeSecret;
       const museToken = cfg.museToken ? await V.dec(cfg.museToken).catch(() => '') : unlockedSecrets.museToken;
-      if (!bridgeSecret && !museToken) return null;
+      const mcpApiKey = cfg.mcpApiKey ? await V.dec(cfg.mcpApiKey).catch(() => '') : unlockedSecrets.mcpApiKey;
+      if (!bridgeSecret && !museToken && !mcpApiKey) return null;
       return {
         workerUrl: safeWorkerBase(cfg.workerUrl),
         bridgeSecret: bridgeSecret || museToken,
-        museToken: museToken || bridgeSecret
+        museToken: museToken || bridgeSecret,
+        mcpApiKey: mcpApiKey || ''
       };
     }
 
     async function applyVaultSecrets(sec = null) {
       await loaded;
-      if (!sec || (!sec.bridgeSecret && !sec.museToken)) {
-        unlockedSecrets = { bridgeSecret: '', museToken: '' };
+      if (!sec || (!sec.bridgeSecret && !sec.museToken && !sec.mcpApiKey)) {
+        unlockedSecrets = { bridgeSecret: '', museToken: '', mcpApiKey: '' };
         return;
       }
       const bs = String(sec.bridgeSecret || sec.museToken || '').trim();
       const mt = String(sec.museToken || sec.bridgeSecret || '').trim();
-      unlockedSecrets = { bridgeSecret: bs, museToken: mt };
+      unlockedSecrets = { bridgeSecret: bs, museToken: mt, mcpApiKey: String(sec.mcpApiKey || '').trim() };
       cachedKeyMask = maskApiKey(mt || bs);
       let dirty = false;
       const secUrl = safeWorkerBase(sec.workerUrl);
@@ -1836,9 +2017,10 @@
         cfg.workerUrl = secUrl;
         dirty = true;
       }
-      if (cfg.bridgeSecret !== '' || cfg.museToken !== '' || !cfg.inVault || cfg.keyPreview !== cachedKeyMask) {
+      if (cfg.bridgeSecret !== '' || cfg.museToken !== '' || cfg.mcpApiKey !== '' || !cfg.inVault || cfg.keyPreview !== cachedKeyMask) {
         cfg.bridgeSecret = '';
         cfg.museToken = '';
+        cfg.mcpApiKey = '';
         cfg.inVault = true;
         cfg.keyPreview = cachedKeyMask;
         dirty = true;
@@ -1850,7 +2032,7 @@
     }
 
     function lockVaultSecrets() {
-      unlockedSecrets = { bridgeSecret: '', museToken: '' };
+      unlockedSecrets = { bridgeSecret: '', museToken: '', mcpApiKey: '' };
       if (cfg.inVault && activeAbort) {
         try { activeAbort.abort(); } catch (_) {}
       }
@@ -1868,9 +2050,12 @@
       testConnection,
       cloudTransfer,
       getCredentials,
+      getOwnerCredentials,
       resetKey,
+      resetMcpKey,
       checkSoftwareUpdate,
       applySoftwareUpdate,
+      verifyUpdateSignature,
       ensureHostBootstrap,
       setVaultHooks,
       exportLegacySecrets,
