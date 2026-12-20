@@ -1766,7 +1766,19 @@
     return map;
   }
 
-  function mergeKdbxDocuments(localDoc, remoteDoc) {
+  // 安全（C13）：导入/合并冲突处理。远程条目时间戳若明显在未来（>本机时间+5 分钟容差，
+  // 多为对方时钟错误或恶意构造），不直接覆盖/删除本地条目——否则一个未来时间戳能永久压过
+  // 之后所有正常修改。方案选「不丢数据最小侵入」：本地原条目保留，远程版另存为
+  // 「（导入冲突副本）」新条目（去容器绑定、防重复导入堆副本），并把冲突清单经 report
+  // 返回调用方待用户确认；时间戳相等但内容不同同理。正常「远程较新」覆盖时把本地版
+  // 快照并入新条目 History，覆盖也可回溯。
+  const MERGE_FUTURE_SKEW_MS = 5 * 60 * 1000;
+  function mergeKdbxDocuments(localDoc, remoteDoc, report = null) {
+    const mergeNowMs = Number(report?.nowMs) > 0 ? Number(report.nowMs) : Date.now();
+    const conflicts = Array.isArray(report?.conflicts) ? report.conflicts : null;
+    const isFutureMs = ms => ms > mergeNowMs + MERGE_FUTURE_SKEW_MS;
+    const clampMs = ms => (isFutureMs(ms) ? mergeNowMs : ms);
+    const noteConflict = c => { if (conflicts) conflicts.push(c); };
     // Merges external KeePass / KeePassXC edits (remoteDoc) into localDoc without losing groups, binary attachments, or custom parameters.
     const remoteBinRefMap = new Map();
     if (Array.isArray(remoteDoc.innerBinaries) && remoteDoc.innerBinaries.length > 0) {
@@ -1800,8 +1812,52 @@
     const { rootGroup: remoteRoot, recycleUuid: remoteRb } = getMetaAndRoot(remoteDoc);
     let localRb = initialLocalRb;
 
+    // C13 冲突副本：远程版另存新条目，本地原条目不动。去容器绑定（副本不能抢填入绑定），
+    // 标题加后缀并写 BAM_ConflictOf 标记；同来源同内容副本已存在时复用，重复导入不堆副本。
+    const walkLocalEntries = (gEl, cb) => {
+      for (const eEl of childEls(gEl, 'Entry')) cb(eEl, gEl);
+      for (const sub of childEls(gEl, 'Group')) walkLocalEntries(sub, cb);
+    };
+    const entryMapsDiffer = (lMap, rMap) => {
+      const keys = new Set([...Object.keys(lMap), ...Object.keys(rMap)]);
+      for (const k of keys) {
+        if (k.startsWith('bam_container') || k === 'bam_conflict_of') continue;
+        if (String(lMap[k] ?? '') !== String(rMap[k] ?? '')) return true;
+      }
+      return false;
+    };
+    const preserveConflictCopy = (rEntry, targetGrp, origUuid, rMap) => {
+      let existingUuid = '';
+      walkLocalEntries(localRoot, eEl => {
+        if (existingUuid) return;
+        const m = readEntryStringsMap(eEl, localDoc.session).raw;
+        if (m.bam_conflict_of === origUuid
+          && String(m.username ?? '') === String(rMap.username ?? '')
+          && String(m.password ?? '') === String(rMap.password ?? '')) {
+          existingUuid = getElText(childEl(eEl, 'UUID')).trim();
+        }
+      });
+      if (existingUuid) return existingUuid;
+      const cloned = cloneRemoteNode(rEntry);
+      const copyUuid = newKeePassUuid();
+      setElText(ensureChildEl(cloned, 'UUID'), copyUuid);
+      removeEntryStringKeys(cloned, new Set(['bam_container', 'bam_containerid', 'bam_containerno', 'bam_containeruid']));
+      const baseTitle = String(rMap.title || rMap.username || '未命名条目');
+      if (!baseTitle.includes('导入冲突副本')) setEntryString(cloned, localDoc.session, 'Title', `${baseTitle}（导入冲突副本）`, false);
+      setEntryString(cloned, localDoc.session, 'BAM_ConflictOf', origUuid, false);
+      touchEntryTimes(cloned, mergeNowMs, false);
+      insertEntryIntoGroup(targetGrp || localRoot, cloned);
+      return copyUuid;
+    };
+
     // 1. Apply remote permanent deletions if remote DeletionTime is newer than local modification
-    for (const [delUuid, delMs] of remoteDel.entries()) {
+    for (const [delUuid, delMsRaw] of remoteDel.entries()) {
+      // C13：未来删除时间不执行也不登记（登记会让后续合并继续删），记冲突待确认。
+      if (isFutureMs(delMsRaw)) {
+        noteConflict({ type: 'future-deletion', uuid: delUuid, remoteModifiedAt: delMsRaw });
+        continue;
+      }
+      const delMs = delMsRaw;
       const found = findEntryWithParent(localRoot, delUuid);
       if (found && delMs >= getElModTimeMs(found.entryEl)) {
         found.groupEl.children = found.groupEl.children.filter(c => c !== found.entryEl);
@@ -1830,6 +1886,8 @@
         if (!lFound || isGroupInsideTrash(localRoot, lFound.groupEl, localRb)) continue;
         const rTrashMs = Math.max(getElLocTimeMs(rEntry), getElModTimeMs(rEntry));
         const lActiveMs = Math.max(getElLocTimeMs(lFound.entryEl), getElModTimeMs(lFound.entryEl));
+        // C13：未来时间的回收站移动不执行，记冲突待确认。
+        if (isFutureMs(rTrashMs) && rTrashMs > lActiveMs) { noteConflict({ type: 'future-trash', uuid: eUuid, remoteModifiedAt: rTrashMs }); continue; }
         if (rTrashMs > lActiveMs) {
           const rbGrp = ensureRecycleBinGroup(localDoc);
           localRb = getMetaAndRoot(localDoc).recycleUuid;
@@ -1845,7 +1903,8 @@
           if (lGrpFound && lGrpFound.parentEl && !isGroupInsideTrash(localRoot, lGrpFound.groupEl, localRb)) {
             const rTrashMs = Math.max(getElLocTimeMs(rSub), getElModTimeMs(rSub));
             const lActiveMs = Math.max(getElLocTimeMs(lGrpFound.groupEl), getElModTimeMs(lGrpFound.groupEl));
-            if (rTrashMs > lActiveMs) {
+            if (isFutureMs(rTrashMs) && rTrashMs > lActiveMs) { noteConflict({ type: 'future-trash-group', uuid: subUuid, remoteModifiedAt: rTrashMs }); }
+            else if (rTrashMs > lActiveMs) {
               const rbGrp = ensureRecycleBinGroup(localDoc);
               localRb = getMetaAndRoot(localDoc).recycleUuid;
               lGrpFound.parentEl.children = lGrpFound.parentEl.children.filter(c => c !== lGrpFound.groupEl);
@@ -1897,7 +1956,8 @@
       } else if (!isParentRoot) {
         const rGrpMod = getElModTimeMs(rGroup);
         const lGrpMod = getElModTimeMs(lTargetGrp);
-        if (rGrpMod > lGrpMod && rGrpName) {
+        if (isFutureMs(rGrpMod) && rGrpMod > lGrpMod) noteConflict({ type: 'future-group', uuid: rGrpUuid, remoteModifiedAt: rGrpMod });
+        else if (rGrpMod > lGrpMod && rGrpName) {
           setElText(ensureChildEl(lTargetGrp, 'Name'), rGrpName);
           touchEntryTimes(lTargetGrp, rGrpMod, false);
         }
@@ -1907,11 +1967,14 @@
         const eUuid = getElText(childEl(rEntry, 'UUID')).trim();
         if (!eUuid) continue;
         const rMod = getElModTimeMs(rEntry);
-        if ((localDel.get(eUuid) || 0) > rMod) continue;
+        if (clampMs(localDel.get(eUuid) || 0) > clampMs(rMod)) continue; // C13：删除/修改时间先钳制未来值再比较
 
         const lFound = findEntryWithParent(localRoot, eUuid);
         if (!lFound) {
-          insertEntryIntoGroup(lTargetGrp, cloneRemoteNode(rEntry));
+          const clonedNew = cloneRemoteNode(rEntry);
+          // C13：新条目若带未来修改时间，钳制到当前时间，避免它在后续合并里永久压过正常修改。
+          if (isFutureMs(rMod)) touchEntryTimes(clonedNew, mergeNowMs, false);
+          insertEntryIntoGroup(lTargetGrp, clonedNew);
         } else {
           const lInTrash = isGroupInsideTrash(localRoot, lFound.groupEl, localRb);
           const lMod = getElModTimeMs(lFound.entryEl);
@@ -1923,8 +1986,31 @@
           const rMapInfo = readEntryStringsMap(rEntry, remoteDoc.session);
           const lMap = lMapInfo.raw;
           const rMap = rMapInfo.raw;
+          // C13：远程时间在未来、或与本地同刻但内容不同——不覆盖本地，远程版另存冲突副本待确认。
+          // 内容相同则无冲突，照常走下面的合并（补字段等）。
+          const futureConflict = isFutureMs(rMod) && rMod > lMod && entryMapsDiffer(lMap, rMap);
+          const equalTimeConflict = rMod > 0 && rMod === lMod && entryMapsDiffer(lMap, rMap);
+          if (futureConflict || equalTimeConflict) {
+            const copyUuid = preserveConflictCopy(rEntry, lTargetGrp, eUuid, rMap);
+            noteConflict({
+              type: futureConflict ? 'future-entry' : 'equal-time-entry',
+              uuid: eUuid,
+              copyUuid,
+              title: rMap.title || lMap.title || '',
+              username: rMap.username || lMap.username || '',
+              localModifiedAt: lMod,
+              remoteModifiedAt: rMod
+            });
+            continue;
+          }
           if (rMod > lMod || (lInTrash && rLocMs > lLocMs)) {
             const cloned = cloneRemoteNode(rEntry);
+            // C13：正常覆盖也保留本地版——把本地条目快照并入新条目 History，覆盖可回溯不丢数据。
+            if (entryMapsDiffer(lMap, rMap)) {
+              const snap = cloneAstNode(lFound.entryEl, localDoc.session, localDoc.session);
+              snap.children = (snap.children || []).filter(c => !(c.type === 'el' && c.name === 'History'));
+              ensureChildEl(cloned, 'History').children.push(snap);
+            }
             const rHasCont = Boolean(rMap.bam_container || rMap.bam_containerid || rMap.bam_containerno || rMap.bam_containeruid);
             const lHasCont = Boolean(lMap.bam_container || lMap.bam_containerid || lMap.bam_containerno || lMap.bam_containeruid);
             if (!rHasCont && lHasCont) {
@@ -1984,22 +2070,26 @@
       const beforeMap = new Map(inspectDatabase(doc).entries.map(e => [e.uuid, e.modifiedAt]));
       const remoteDoc = await openKdbxDocument(u8, password, keyfileBuffer);
       let incomingUuids;
+      const mergeReport = { conflicts: [] }; // C13：冲突清单随导入结果返回待确认
       try {
         incomingUuids = new Set(inspectDatabase(remoteDoc).entries.map(e => e.uuid));
-        mergeKdbxDocuments(doc, remoteDoc);
+        mergeKdbxDocuments(doc, remoteDoc, mergeReport);
       } finally {
         destroyKdbxDocument(remoteDoc);
       }
       const afterEntries = inspectDatabase(doc).entries;
       const addedList = afterEntries.filter(e => !beforeMap.has(e.uuid));
       const updatedList = afterEntries.filter(e => beforeMap.has(e.uuid) && incomingUuids.has(e.uuid) && e.modifiedAt > beforeMap.get(e.uuid));
-      const touched = afterEntries.filter(e => !beforeMap.has(e.uuid) || incomingUuids.has(e.uuid)).map(e => e.uuid);
+      // C13：冲突副本不进 touched，避免导入后自动绑容器/自动登录抢占原账号。
+      const conflictCopyUuids = new Set(mergeReport.conflicts.map(c => c.copyUuid).filter(Boolean));
+      const touched = afterEntries.filter(e => (!beforeMap.has(e.uuid) || incomingUuids.has(e.uuid)) && !conflictCopyUuids.has(e.uuid)).map(e => e.uuid);
       return {
         format: 'kdbx',
         added: addedList.length,
         updated: updatedList.length,
         totalImported: touched.length,
-        touchedUuids: touched
+        touchedUuids: touched,
+        conflicts: mergeReport.conflicts
       };
     }
 
@@ -2011,33 +2101,44 @@
       const beforeMap = new Map(inspectDatabase(doc).entries.map(e => [e.uuid, e.modifiedAt]));
       const session = createSessionMask();
       let incomingUuids = new Set();
+      const mergeReport = { conflicts: [] }; // C13：冲突清单随导入结果返回待确认
       try {
         const tree = parseXmlTree(rawText);
         unmaskProtectedValuesInTree(tree, null, session, true);
         protectSensitivePlainStringsInTree(tree, session);
         const xmlDoc = { tree, session, major: 4, minor: 0 };
         incomingUuids = new Set(inspectDatabase(xmlDoc).entries.map(e => e.uuid));
-        mergeKdbxDocuments(doc, xmlDoc);
+        mergeKdbxDocuments(doc, xmlDoc, mergeReport);
       } finally {
         session.destroy();
       }
       const afterEntries = inspectDatabase(doc).entries;
       const addedList = afterEntries.filter(e => !beforeMap.has(e.uuid));
       const updatedList = afterEntries.filter(e => beforeMap.has(e.uuid) && incomingUuids.has(e.uuid) && e.modifiedAt > beforeMap.get(e.uuid));
-      const touched = afterEntries.filter(e => !beforeMap.has(e.uuid) || incomingUuids.has(e.uuid)).map(e => e.uuid);
+      // C13：冲突副本不进 touched，避免导入后自动绑容器/自动登录抢占原账号。
+      const conflictCopyUuids = new Set(mergeReport.conflicts.map(c => c.copyUuid).filter(Boolean));
+      const touched = afterEntries.filter(e => (!beforeMap.has(e.uuid) || incomingUuids.has(e.uuid)) && !conflictCopyUuids.has(e.uuid)).map(e => e.uuid);
       return {
         format: 'xml',
         added: addedList.length,
         updated: updatedList.length,
         totalImported: touched.length,
-        touchedUuids: touched
+        touchedUuids: touched,
+        conflicts: mergeReport.conflicts
       };
     }
 
     // 3. Plain text lines (supports v1.5.0 parseAccountLines: email----password----2fa / email:pass:2fa / Excel tabs / Gemini API keys)
     const GEMINI_KEY_RE = /\b(AIza[0-9A-Za-z_-]{30,45}|AQ\.[0-9A-Za-z_-]{20,120})\b/g;
     const snap = inspectDatabase(doc);
-    const byUser = new Map(snap.entries.filter(e => e.entryKind !== 'api' && e.username).map(e => [e.username.trim().toLowerCase(), e]));
+    // C13：同用户名多条时优先非冲突副本作比对基准，副本不能反过来遮蔽原条目。
+    const byUser = new Map();
+    for (const e of snap.entries) {
+      if (e.entryKind === 'api' || !e.username) continue;
+      const k = e.username.trim().toLowerCase();
+      const prev = byUser.get(k);
+      if (!prev || (String(prev.title || '').includes('导入冲突副本') && !String(e.title || '').includes('导入冲突副本'))) byUser.set(k, e);
+    }
     const existingApiSecrets = new Map();
     for (const e of snap.entries) {
       if (e.entryKind === 'api') {
@@ -2048,7 +2149,50 @@
       }
     }
     const touchedUuids = [];
+    const conflicts = []; // C13：明文同用户名冲突清单，随结果返回待确认
     let added = 0, updated = 0;
+    // C13：明文导入同用户名但密码/OTP 与库中不同——不静默覆盖，另存冲突副本（去重、防绑容器：
+    // 副本不进 touchedUuids），原条目保留；密码相同/库中为空时照常更新补齐。
+    const handleExistingPlain = (ex, username, pwd, otp, notes) => {
+      let det = null;
+      try { det = readEntrySecretDetail(doc, ex.uuid); } catch (_) {}
+      const pwConflict = Boolean(det && pwd && det.password && pwd !== det.password);
+      const otpConflict = Boolean(det && otp && det.otpSecret && KP.cleanOtpSecret(otp) !== KP.cleanOtpSecret(det.otpSecret));
+      if (pwConflict || otpConflict) {
+        let copyUuid = '';
+        for (const e of inspectDatabase(doc).entries) {
+          if (e.username?.trim().toLowerCase() !== username.trim().toLowerCase()) continue;
+          if (!String(e.title || '').includes('导入冲突副本')) continue;
+          try { if (readEntrySecretDetail(doc, e.uuid).password === pwd) { copyUuid = e.uuid; break; } } catch (_) {}
+        }
+        if (!copyUuid) {
+          copyUuid = upsertEntry(doc, {
+            groupUuid: ex.groupUuid || defaultGroupUuid,
+            groupName: defaultGroupName,
+            entryKind: 'account',
+            title: `${ex.title || username}（导入冲突副本）`,
+            username,
+            password: pwd,
+            otpSecret: otp || undefined,
+            url: ex.url || '',
+            notes: notes || '',
+            customFields: [{ key: 'BAM_ConflictOf', value: ex.uuid }]
+          });
+          added++;
+        }
+        conflicts.push({ type: 'plain-username', uuid: ex.uuid, copyUuid, username });
+        return;
+      }
+      upsertEntry(doc, {
+        uuid: ex.uuid,
+        entryKind: 'account',
+        password: pwd,
+        ...(otp ? { otpSecret: otp } : {}),
+        ...(notes && !ex.notes ? { notes } : {})
+      });
+      touchedUuids.push(ex.uuid);
+      updated++;
+    };
 
     // First handle any standalone Gemini API Key lines (without @ email)
     const remainingAcctLines = [];
@@ -2099,14 +2243,7 @@
         const uLower = item.email.toLowerCase();
         const ex = byUser.get(uLower);
         if (ex) {
-          upsertEntry(doc, {
-            uuid: ex.uuid,
-            entryKind: 'account',
-            password: item.password,
-            ...(item.twoFactorCode ? { otpSecret: item.twoFactorCode } : {})
-          });
-          touchedUuids.push(ex.uuid);
-          updated++;
+          handleExistingPlain(ex, item.email, item.password, item.twoFactorCode || '', '');
         } else {
           const uuid = upsertEntry(doc, {
             groupUuid: defaultGroupUuid,
@@ -2151,15 +2288,7 @@
         const uLower = username.toLowerCase();
         const ex = byUser.get(uLower);
         if (ex) {
-          upsertEntry(doc, {
-            uuid: ex.uuid,
-            entryKind: 'account',
-            password: pwd,
-            ...(otp ? { otpSecret: otp } : {}),
-            ...(noteRest && !ex.notes ? { notes: noteRest } : {})
-          });
-          touchedUuids.push(ex.uuid);
-          updated++;
+          handleExistingPlain(ex, username, pwd, otp, noteRest);
         } else {
           const uuid = upsertEntry(doc, {
             groupUuid: defaultGroupUuid,
@@ -2178,10 +2307,10 @@
         }
       }
     }
-    if (!added && !updated) {
+    if (!added && !updated && !conflicts.length) {
       throw Error('没有解析到可导入的账号或 API 密钥（支持 .kdbx / KeePass .xml，或每行 账号----密码----2FA密钥 / Gemini Key）');
     }
-    return { format: 'plain', added, updated, totalImported: added + updated, touchedUuids };
+    return { format: 'plain', added, updated, totalImported: added + updated, touchedUuids, conflicts };
   }
 
   function exportToKeePassXcCsv() {

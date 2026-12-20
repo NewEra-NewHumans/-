@@ -287,7 +287,7 @@ function doPost(e) {
 
   function createGDrive(api, deps = {}) {
     const DB = deps.db || root.BAMFlowDB;
-    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isSealed: () => false, isLocked: () => false };
+    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', migrateValue: async v => ({ value: v || '', migrated: false }), isSealed: () => false, isLocked: () => false };
     const log = (lvl, msg) => { try { deps.log?.(lvl, 'Google网盘 | ' + msg); } catch (_) {} };
     const notify = () => { try { api.runtime.sendMessage({ event: 'bam.flow.changed' }).catch(() => {}); } catch (_) {} };
     const extOrig = () => {
@@ -310,10 +310,31 @@ function doPost(e) {
     let unlockedSecrets = { gasSecret: '', oauthClientSecret: '', oauthRefreshToken: '' };
     let vaultHooks = { isConfigured: () => false, isUnlocked: () => false, onMutate: null };
 
+    // 安全（明文迁移）：旧版本 cfg 里 gasSecret/oauthClientSecret/oauthRefreshToken 可能是明文。
+    // 保存路径早已 V.enc 加密，这里补读路径：读到明文立即 migrateValue 回写密文；
+    // vault 锁定时 migrateValue 原样返回，解锁后下次读取再补迁。
+    let cfgMigrateInFlight = null;
+    async function migratePlainCfgSecrets() {
+      if (cfgMigrateInFlight) return cfgMigrateInFlight;
+      cfgMigrateInFlight = (async () => {
+        if (typeof V.migrateValue !== 'function') return;
+        let dirty = false;
+        for (const f of ['gasSecret', 'oauthClientSecret', 'oauthRefreshToken']) {
+          const cur = cfg[f];
+          if (!cur || typeof cur !== 'string') continue;
+          const m = await V.migrateValue(cur).catch(() => null);
+          if (m && m.migrated && cfg[f] === cur) { cfg[f] = m.value; dirty = true; }
+        }
+        if (dirty) await DB.set(KV_CFG, cfg).catch(() => {});
+      })().finally(() => { cfgMigrateInFlight = null; });
+      return cfgMigrateInFlight;
+    }
+
     const loaded = (async () => {
       try {
         const savedCfg = await DB.get(KV_CFG);
         if (savedCfg && typeof savedCfg === 'object') cfg = { ...defaultConfig(), ...savedCfg };
+        await migratePlainCfgSecrets().catch(() => {});
         const savedUp = await DB.get(KV_UPLOADS);
         if (savedUp && typeof savedUp === 'object' && !Array.isArray(savedUp)) uploads = savedUp;
         const savedPol = await DB.get(KV_POLICIES);
@@ -543,6 +564,7 @@ function doPost(e) {
         let refreshToken = unlockedSecrets.oauthRefreshToken || '';
         if (!refreshToken && !cfg.inVaultOAuth) {
           if (V.isLocked()) throw Error('主密码未解锁，无法读取 Google 网盘授权令牌');
+          await migratePlainCfgSecrets().catch(() => {});
           clientSecret = cfg.oauthClientSecret ? await V.dec(cfg.oauthClientSecret) : '';
           refreshToken = cfg.oauthRefreshToken ? await V.dec(cfg.oauthRefreshToken) : '';
         } else if (!refreshToken && cfg.inVaultOAuth) {
@@ -749,7 +771,7 @@ function doPost(e) {
       if (!secret && cfg.inVaultGas && !vaultHooks.isUnlocked()) {
         throw Error('主密码未解锁，无法读取 Google 网盘密钥');
       }
-      if (!secret && cfg.gasSecret) secret = await V.dec(cfg.gasSecret);
+      if (!secret && cfg.gasSecret) { await migratePlainCfgSecrets().catch(() => {}); secret = await V.dec(cfg.gasSecret); }
       // 安全修复（L6）：没有 secret 直接拒绝调用并给出重新部署引导，不再无鉴权请求。
       if (!secret) throw Error(GAS_SECRET_HINT);
       const r = await fetch(cfg.gasUrl, {
@@ -1467,6 +1489,7 @@ function doPost(e) {
         const p = await callHostInternal('/internal/oauth-poll').catch(() => null);
         if (!p || !p.done) continue;
         if (p.error || !p.code) throw Error('Google 授权未完成：' + (p.error || '没有授权码'));
+        await migratePlainCfgSecrets().catch(() => {});
         const secret = unlockedSecrets.oauthClientSecret || (cfg.oauthClientSecret ? await V.dec(cfg.oauthClientSecret) : '');
         const params = new URLSearchParams({
           code: p.code,
@@ -1606,6 +1629,7 @@ function doPost(e) {
     async function exportLegacySecrets() {
       await loaded;
       if (V.isLocked()) return null;
+      await migratePlainCfgSecrets().catch(() => {});
       const gasSecret = cfg.gasSecret ? await V.dec(cfg.gasSecret).catch(() => '') : unlockedSecrets.gasSecret;
       const oauthClientSecret = cfg.oauthClientSecret ? await V.dec(cfg.oauthClientSecret).catch(() => '') : unlockedSecrets.oauthClientSecret;
       const oauthRefreshToken = cfg.oauthRefreshToken ? await V.dec(cfg.oauthRefreshToken).catch(() => '') : unlockedSecrets.oauthRefreshToken;

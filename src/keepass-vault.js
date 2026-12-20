@@ -1490,6 +1490,7 @@
       if (cfg.kdbxPath) {
         let expectedSha = lastDiskSha256;
         let mergedExternal = false;
+        let mergedConflicts = []; // C13
 
         for (let attempt = 0; attempt < 3; attempt++) {
           const res = await hostInternal('/internal/kdbx-write', {
@@ -1509,7 +1510,10 @@
             try {
               const remoteDoc = await K.openKdbxDocument(diskBytes, '', null, comp);
               try {
-                K.mergeKdbxDocuments(currentDoc, remoteDoc);
+                // C13：外部合并冲突不静默覆盖，冲突副本已另存；计数随保存结果返回。
+                const mergeReport = { conflicts: [] };
+                K.mergeKdbxDocuments(currentDoc, remoteDoc, mergeReport);
+                mergedConflicts = mergeReport.conflicts;
               } finally {
                 K.destroyKdbxDocument ? K.destroyKdbxDocument(remoteDoc) : remoteDoc.session.destroy();
               }
@@ -1536,7 +1540,7 @@
           if (mergedExternal) {
             await syncEmailsToFlowAccountPool(currentDoc);
           }
-          return { mergedExternal };
+          return { mergedExternal, mergedConflicts };
         }
       }
 
@@ -1578,7 +1582,9 @@
           const comp = K.getDocCompositeKeyBytes(currentDoc);
           try {
             const remoteDoc = await K.openKdbxDocument(diskBytes, '', null, comp);
-            try { K.mergeKdbxDocuments(currentDoc, remoteDoc); }
+            // C13：同上，冲突副本另存不覆盖；后台轮询无界面通道，靠副本标题与下次导入清单暴露。
+            const mergeReport = { conflicts: [] };
+            try { K.mergeKdbxDocuments(currentDoc, remoteDoc, mergeReport); }
             finally { K.destroyKdbxDocument ? K.destroyKdbxDocument(remoteDoc) : remoteDoc.session.destroy(); }
           } finally {
             comp.fill(0);
@@ -2326,6 +2332,8 @@
             format: impRes.format,
             added: impRes.added,
             updated: impRes.updated,
+            // C13：导入冲突清单（原条目保留、远程/明文版另存「导入冲突副本」），界面应提示用户核对。
+            conflicts: impRes.conflicts || [],
             createdContainers: pairRes.createdContainers,
             ids: importedContainerIds,
             autoLoginQueued,

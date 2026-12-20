@@ -95,7 +95,7 @@
 
   function createMuseBridge(api, deps = {}) {
     const DB = deps.db || root.BAMFlowDB;
-    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isLocked: () => false };
+    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', migrateValue: async v => ({ value: v || '', migrated: false }), isSealed: () => false, isLocked: () => false };
     const log = (lvl, msg) => {
       try { deps.log?.(lvl, '网络AI连接 | ' + msg); } catch (_) {}
     };
@@ -153,12 +153,34 @@
 
     if (typeof V.onRekey === 'function') {
       V.onRekey(async t => {
-        if (!cfg.bridgeSecret && !cfg.museToken && !cfg.mcpApiKey) return;
+        if (!cfg.bridgeSecret && !cfg.museToken && !cfg.mcpApiKey && !cfg.updateSigningPrivateKey) return;
         if (cfg.bridgeSecret) cfg.bridgeSecret = await t(cfg.bridgeSecret);
         if (cfg.museToken) cfg.museToken = await t(cfg.museToken);
         if (cfg.mcpApiKey) cfg.mcpApiKey = await t(cfg.mcpApiKey);
+        // 安全修复（签名密钥）：发布签名私钥随 vault 换钥匙一并重加密。
+        if (cfg.updateSigningPrivateKey) cfg.updateSigningPrivateKey = await t(cfg.updateSigningPrivateKey);
         await DB.set(KV_MUSE_CFG, cfg);
       });
+    }
+
+    // 安全（明文迁移）：旧版本 cfg 里 bridgeSecret/museToken/mcpApiKey 可能是明文。
+    // 保存路径早已 V.enc 加密，这里补读路径：读到明文立即 migrateValue 回写密文；
+    // vault 锁定时 migrateValue 原样返回、保持现状，解锁后下次 getSecrets 再补迁。
+    let cfgMigrateInFlight = null;
+    async function migratePlainCfgSecrets() {
+      if (cfgMigrateInFlight) return cfgMigrateInFlight;
+      cfgMigrateInFlight = (async () => {
+        if (typeof V.migrateValue !== 'function') return;
+        let dirty = false;
+        for (const f of ['bridgeSecret', 'museToken', 'mcpApiKey']) {
+          const cur = cfg[f];
+          if (!cur || typeof cur !== 'string') continue;
+          const m = await V.migrateValue(cur).catch(() => null);
+          if (m && m.migrated && cfg[f] === cur) { cfg[f] = m.value; dirty = true; }
+        }
+        if (dirty) await DB.set(KV_MUSE_CFG, cfg).catch(() => {});
+      })().finally(() => { cfgMigrateInFlight = null; });
+      return cfgMigrateInFlight;
     }
 
     const loaded = (async () => {
@@ -167,6 +189,7 @@
         if (saved && typeof saved === 'object') {
           cfg = { ...defaultConfig(), ...saved };
         }
+        await migratePlainCfgSecrets().catch(() => {});
       } catch (e) {
         log('warn', '读取网络 AI 配置失败：' + (e.message || e));
       }
@@ -192,6 +215,7 @@
       if (cfg.inVault || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked()) || V.isLocked()) {
         throw Error('主密码未解锁，无法读取 API 密钥');
       }
+      await migratePlainCfgSecrets().catch(() => {});
       const bridgeSecret = cfg.bridgeSecret ? await V.dec(cfg.bridgeSecret) : '';
       const museToken = cfg.museToken ? await V.dec(cfg.museToken) : '';
       const mcpApiKey = cfg.mcpApiKey ? await V.dec(cfg.mcpApiKey) : '';
@@ -257,6 +281,8 @@
           ? '独立 MCP 连接密钥尚未写入网关：请点「一键部署/更新网关」重新部署，部署后旧连接码（旧版含主密钥）立即失效，请重新复制连接码给 AI 客户端。'
           : '',
         updatePublicKeySet: !!String(cfg.updatePublicKey || '').trim(),
+        // 安全修复（签名密钥）：本机是否持有发布签名私钥（只报有无，永不外泄内容）。
+        hasUpdateSigningKey: !!cfg.updateSigningPrivateKey,
         updateSignatureNote: String(cfg.updatePublicKey || '').trim()
           ? '已启用 Ed25519 签名校验：更新包须带发布方签名（对 SHA-256 十六进制串签名，base64），验签失败拒绝安装。'
           : '未启用签名校验：当前仅 SHA-256 校验（哈希与包同源下发）。可在设置填入发布方 Ed25519 公钥（base64）启用验签。',
@@ -297,6 +323,12 @@
         next.updatePublicKey = pk;
       }
       if (patch.autoUpdate !== undefined) next.autoUpdate = !!patch.autoUpdate;
+      // 安全修复（签名密钥）：发布签名私钥只以 vault 加密形态存 cfg（enc1:），
+      // 不进 publicState/日志/连接码；主密码模式下生成与签名都要求已解锁。
+      if (patch.updateSigningPrivateKey !== undefined) {
+        const pkcs8 = String(patch.updateSigningPrivateKey || '').trim();
+        next.updateSigningPrivateKey = pkcs8 ? await V.enc(pkcs8) : '';
+      }
       if (patch.updateFeedUrl !== undefined) {
         const rawFeed = String(patch.updateFeedUrl || '').trim();
         if (!rawFeed) {
@@ -543,8 +575,143 @@
       };
     }
 
+    // ---------- 安全修复（L7/L8/签名密钥）----------
+    const b64FromBytes = (buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      return btoa(bin);
+    };
+    const bytesFromB64 = (b64) => {
+      const bin = atob(String(b64).replace(/-/g, '+').replace(/_/g, '/'));
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+    async function sha256HexText(text) {
+      return sha256HexFromBuf(new TextEncoder().encode(String(text)).buffer);
+    }
+    async function hmacHexText(secretHexOrText, message) {
+      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(secretHexOrText)),
+        { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(message)));
+      return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    // 安全修复（L8）：生成短期限派生令牌（默认 60 分钟、上限 60 分钟），scope 仅
+    // videokit，供 VideoKit 页 ?token= 场景；owner 原密钥不再进 URL。签名密钥由
+    // owner 主密钥域分离派生，Worker 端同法校验（verifyDerivedToken）。
+    async function createDerivedUrlToken({ ttlMinutes = 60 } = {}) {
+      await loaded;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) throw Error('尚未部署私人云网关，请先点击「一键部署私人云」');
+      const { museToken, bridgeSecret } = await getSecrets();
+      const owner = museToken || bridgeSecret;
+      if (!owner) throw Error('API 密钥尚未解锁');
+      const ttl = Math.max(1, Math.min(60, Math.round(Number(ttlMinutes) || 60)));
+      const exp = Date.now() + ttl * 60000;
+      // 房间与 Worker owner 房间同规则：fbk_ 主密钥派生 room_，否则 singleton。
+      const room = /^fbk_[0-9a-f]{32,128}$/i.test(owner.trim())
+        ? 'room_' + (await sha256HexText('flowbrowser-room-v1:' + owner.trim().toLowerCase())).slice(0, 40)
+        : 'singleton';
+      const payload = { scope: 'videokit', room, jti: crypto.randomUUID(), exp };
+      const body = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const derivedSecret = await sha256HexText('flowbrowser-url-token-v1:' + owner);
+      const sig = await hmacHexText(derivedSecret, body);
+      const token = `fbd.${body}.${sig}`;
+      return { token, url: `${base}/videokit?token=${encodeURIComponent(token)}`, expiresAt: exp, ttlMinutes: ttl, scope: 'videokit' };
+    }
+
+    // 安全修复（L7）：撤销 OAuth 委托令牌（owner 调用网关撤销入口）。
+    // all=true 撤销全部（整代失效）；传 jti 撤销单个。网关未升级时明确报错提示重新部署。
+    async function revokeOAuthTokens({ all = false, jti = '' } = {}) {
+      await loaded;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) throw Error('尚未部署私人云网关');
+      const { museToken, bridgeSecret } = await getSecrets();
+      const bearer = museToken || bridgeSecret;
+      if (!bearer) throw Error('API 密钥尚未解锁');
+      const r = await fetch(`${base}/api/v1/oauth/revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(all ? { all: true } : { jti: String(jti || '') }),
+        signal: AbortSignal.timeout(15000)
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        throw Error((data.error || `撤销失败 (HTTP ${r.status})`) + '；若网关版本较旧，请先重新部署网关再撤销');
+      }
+      log('warn', all ? '已撤销全部 OAuth 委托授权，客户端需重新授权' : '已撤销单个 OAuth 委托令牌');
+      return data;
+    }
+
+    async function listOAuthTokens() {
+      await loaded;
+      const base = normalizeWorkerBase(cfg.workerUrl);
+      if (!base) throw Error('尚未部署私人云网关');
+      const { museToken, bridgeSecret } = await getSecrets();
+      const bearer = museToken || bridgeSecret;
+      if (!bearer) throw Error('API 密钥尚未解锁');
+      const r = await fetch(`${base}/api/v1/oauth/tokens`, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        signal: AbortSignal.timeout(15000)
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) throw Error(data.error || `查询失败 (HTTP ${r.status})`);
+      return data;
+    }
+
+    // 安全修复（签名密钥）：本地生成 Ed25519 发布签名密钥对。私钥 PKCS8 经 vault
+    // 加密保存（不导出明文、不进日志）；公钥自动填入 updatePublicKey 启用验签。
+    // 已有公钥/私钥时必须二次确认（旧签名随即失效、已发布包需重新签名发布）。
+    async function generateUpdateSigningKey({ confirmReplace = false } = {}) {
+      await loaded;
+      await V.ready;
+      if (V.isLocked() || (vaultHooks.isConfigured() && !vaultHooks.isUnlocked())) {
+        throw Error('主密码未解锁，无法安全保存签名私钥，请先解锁密码库');
+      }
+      const hasExisting = !!String(cfg.updatePublicKey || '').trim() || !!cfg.updateSigningPrivateKey;
+      if (hasExisting && !confirmReplace) {
+        return { ok: false, needsConfirm: true, warning: '已存在发布公钥/签名私钥：生成新密钥后旧签名立即失效，已发布的更新包须用新私钥重新签名发布。确认替换请再次点击并确认。' };
+      }
+      let pair;
+      try {
+        pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+      } catch (err) {
+        throw Error('当前 Firefox 不支持 WebCrypto Ed25519 生成密钥（' + (err?.message || err) + '），请升级 Firefox 后重试');
+      }
+      const pubRaw = await crypto.subtle.exportKey('raw', pair.publicKey);
+      const privPkcs8 = await crypto.subtle.exportKey('pkcs8', pair.privateKey);
+      const publicKey = b64FromBytes(pubRaw);
+      await saveConfig({ updatePublicKey: publicKey, updateSigningPrivateKey: b64FromBytes(privPkcs8) });
+      log('warn', '已生成发布签名密钥：私钥已加密保存在本机，公钥已填入验签设置；此后发布更新将自动签名');
+      return { ok: true, publicKey, state: publicState() };
+    }
+
+    // 用本机签名私钥对更新包 SHA-256 十六进制串签名（与 verifyUpdateSignature 同口径）。
+    async function signUpdateSha256(shaHex) {
+      if (!cfg.updateSigningPrivateKey) return '';
+      const pkcs8B64 = await V.dec(cfg.updateSigningPrivateKey);
+      let key;
+      try {
+        key = await crypto.subtle.importKey('pkcs8', bytesFromB64(pkcs8B64), { name: 'Ed25519' }, false, ['sign']);
+      } catch (err) {
+        throw Error('签名私钥不可用（' + (err?.message || err) + '），已拒绝发布未签名更新包');
+      }
+      const sig = await crypto.subtle.sign({ name: 'Ed25519' }, key,
+        new TextEncoder().encode(String(shaHex).trim().toLowerCase()));
+      return b64FromBytes(sig);
+    }
+
     async function resetKey(workerUrl) {
       await loaded;
+      // 安全修复（L7）：重置主密钥前先用旧密钥撤销全部 OAuth 委托令牌（尽力而为；
+      // 网关不可达/旧版时靠重新部署轮换签名密钥兜底，警告文案仍明示）。
+      let oauthRevoked = false;
+      if (cfg.workerUrl) {
+        oauthRevoked = await revokeOAuthTokens({ all: true }).then(() => true).catch(() => false);
+        if (oauthRevoked) log('warn', '重置密钥：已自动撤销全部 OAuth 委托授权');
+      }
       const freshKey = generateDeviceApiKey();
       const targetUrl = workerUrl !== undefined
         ? normalizeWorkerBase(workerUrl)
@@ -568,6 +735,7 @@
         apiKey: freshKey,
         mcpUrl: state.mcpUrl,
         needsRedeploy: !!targetUrl,
+        oauthRevoked,
         oldKeyRevoked: !targetUrl,
         warning: targetUrl
           ? '旧密钥、旧连接码与旧 OAuth 授权在重新部署私人云网关前仍然有效，请立即点「一键部署/更新网关」；部署完成后旧凭据失效，请重新复制连接码。'
@@ -579,12 +747,18 @@
     // 新密钥写入 Worker bindings 后才生效，旧连接码随重新部署失效。
     async function resetMcpKey() {
       await loaded;
+      // 安全修复（L7）：重置连接密钥时一并撤销全部 OAuth 委托令牌，避免旧授权残留。
+      let oauthRevoked = false;
+      if (cfg.workerUrl) {
+        oauthRevoked = await revokeOAuthTokens({ all: true }).then(() => true).catch(() => false);
+      }
       const fresh = generateMcpApiKey();
       const state = await saveConfig({ mcpApiKey: fresh, mcpKeyPendingRedeploy: !!cfg.workerUrl });
       log('warn', '已重置 MCP 连接密钥：重新部署网关后旧连接码失效，请重新复制连接码');
       return {
         state,
         mcpApiKey: fresh,
+        oauthRevoked,
         needsRedeploy: !!cfg.workerUrl,
         warning: cfg.workerUrl
           ? '旧连接码在重新部署私人云网关前仍然有效；部署完成后旧连接码失效，请重新复制新连接码给 AI 客户端。'
@@ -716,7 +890,7 @@
           Authorization: `Bearer ${bridgeSecret}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.5' }),
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.6' }),
         signal: AbortSignal.timeout(12000)
       });
       let r;
@@ -784,7 +958,7 @@
     async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
       await loaded;
       await ensureHostBootstrap({ refreshSha: true });
-      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.5';
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.6';
       const candidates = [];
       let lastCheckErr = null;
       const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
@@ -968,7 +1142,7 @@
           notify();
           return { ok: false, skipped: true, reason: 'pending_confirm' };
         }
-        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.5';
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.6';
         const chk = runtimeState.softwareUpdate?.latest
           ? runtimeState.softwareUpdate
           : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
@@ -1146,7 +1320,7 @@
       await loaded;
       if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
       const ver = String(version || '').trim();
-      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.5）');
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.6）');
       const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
       if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
       // 安全修复（I19）：base64 解码前先按长度估算拦截超大包（上限 64 MiB）。
@@ -1158,6 +1332,13 @@
       const bytes = new Uint8Array(binStr.length);
       for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
       const sha256 = await sha256HexFromBuf(bytes.buffer);
+      // 安全修复（签名密钥）：本机有签名私钥且调用方未给签名时自动签名透传；
+      // 签名失败直接拒绝发布，不发未签名包（已配公钥的客户端会拒装）。
+      let finalSignature = String(signature || '').trim();
+      if (!finalSignature && cfg.updateSigningPrivateKey) {
+        finalSignature = await signUpdateSha256(sha256);
+        log('info', '更新包已用本机发布签名私钥自动签名（Ed25519）');
+      }
       const base = normalizeWorkerBase(cfg.workerUrl);
       const { museToken, bridgeSecret } = await getSecrets();
       const bearer = museToken || bridgeSecret;
@@ -1173,7 +1354,7 @@
           'X-Update-Notes': encodeURIComponent(String(notes || '')),
           'X-Update-Public': isPublic === false ? '0' : '1',
           // 安全修复（L4）：发布方离线 Ed25519 签名（对 sha256 十六进制串，base64）透传存储。
-          ...(String(signature || '').trim() ? { 'X-Update-Signature': String(signature).trim() } : {})
+          ...(finalSignature ? { 'X-Update-Signature': finalSignature } : {})
         },
         body: bytes,
         signal: AbortSignal.timeout(120000)
@@ -1185,7 +1366,7 @@
         }
         throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
       }
-      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.5';
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.6';
       runtimeState.softwareUpdate = {
         checkedAt: Date.now(),
         currentVersion: curVer,
@@ -1336,7 +1517,7 @@
           if (!base) break;
           const { bridgeSecret } = await getSecrets();
           await refreshKeyMask();
-          const version = api.runtime?.getManifest?.()?.version || '1.6.9.5';
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.6';
 
           // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
           if (!runtimeState.connected) {
@@ -1935,6 +2116,11 @@
       if (op === 'credentials') return getCredentials();
       if (op === 'resetKey') return resetKey(msg.workerUrl);
       if (op === 'resetMcpKey') return resetMcpKey();
+      // 安全修复（L7/L8/签名密钥）：撤销 OAuth、派生 URL 令牌、生成签名密钥。
+      if (op === 'revokeOAuthTokens') return revokeOAuthTokens(msg);
+      if (op === 'listOAuthTokens') return listOAuthTokens();
+      if (op === 'createDerivedUrlToken') return createDerivedUrlToken(msg);
+      if (op === 'generateUpdateSigningKey') return generateUpdateSigningKey(msg);
       if (op === 'saveConfig') return saveConfig(msg.config || msg);
       if (op === 'test') return testConnection();
       if (op === 'connectorPrompt') return getConnectorPrompt();
@@ -2053,6 +2239,10 @@
       getOwnerCredentials,
       resetKey,
       resetMcpKey,
+      revokeOAuthTokens,
+      listOAuthTokens,
+      createDerivedUrlToken,
+      generateUpdateSigningKey,
       checkSoftwareUpdate,
       applySoftwareUpdate,
       verifyUpdateSignature,

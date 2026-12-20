@@ -649,6 +649,59 @@ async function resolveOAuthSecret(env) {
   return ephemeralOAuthSecret;
 }
 
+// 安全修复（L7）：OAuth access token 有效期 90 天→30 天，且带 jti+代次（gen），
+// 可经 DO 撤销表单个撤销或整代撤销（撤销全部）。无 jti 的存量旧令牌一律拒绝，
+// 重新部署后旧授权失效、客户端需重新走一次 OAuth 授权。
+const OAUTH_ACCESS_TTL_MS = 30 * 86400000;
+// 安全修复（L8）：URL 场景短期限派生令牌上限 1 小时，scope 仅 videokit。
+const DERIVED_TOKEN_MAX_TTL_MS = 3600000;
+
+function oauthSysStub(env) {
+  return env.FLOW_HUB ? env.FLOW_HUB.get(env.FLOW_HUB.idFromName('__sys_oauth__')) : null;
+}
+
+async function oauthInternal(env, path, body) {
+  const stub = oauthSysStub(env);
+  if (!stub) return null;
+  try {
+    return await stub.fetch(new Request('https://internal' + path, {
+      method: 'POST',
+      headers: { 'X-Flow-Internal': '1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    })).then(r => r.json()).catch(() => null);
+  } catch (_) { return null; }
+}
+
+// 校验 OAuth 令牌未被撤销：jti 在撤销表、或代次落后于当前代次（撤销全部后）即拒绝。
+// DO 不可用时 fail-closed（拒绝委托令牌，不影响 owner/MCP 密钥直连）。
+async function isOAuthTokenRevoked(env, claims) {
+  if (!claims?.jti || !Number.isFinite(Number(claims.gen))) return true;
+  const r = await oauthInternal(env, '/_internal/oauth-token-check', { jti: String(claims.jti), gen: Number(claims.gen) });
+  return !(r && r.ok && !r.revoked);
+}
+
+// 安全修复（L8）：派生令牌校验。签名密钥由 owner 主密钥 HMAC 派生（域分离），
+// 令牌本身泄露不暴露 owner 密钥；scope 只许 videokit，过期即失效。
+async function verifyDerivedToken(env, token) {
+  if (!token || !token.startsWith('fbd.')) return null;
+  const ownerSecret = String(env.MUSE_API_TOKEN || env.BRIDGE_SECRET || '').trim();
+  if (!ownerSecret) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const derivedSecret = await sha256Hex('flowbrowser-url-token-v1:' + ownerSecret);
+  const expected = await hmacHex(derivedSecret, parts[1]);
+  if (!timingSafeEq(expected, parts[2])) return null;
+  try {
+    const pad = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const data = JSON.parse(atob(pad));
+    if (data.scope !== 'videokit') return null;
+    if (!Number.isFinite(Number(data.exp)) || Date.now() > Number(data.exp)) return null;
+    // 即使签名有效，超长有效期（>1 小时+5 分钟时钟偏差）也拒绝，防生成端误发长命令牌。
+    if (Number(data.exp) - Date.now() > DERIVED_TOKEN_MAX_TTL_MS + 300000) return null;
+    return data;
+  } catch (_) { return null; }
+}
+
 async function signJwtLike(secret, payload) {
   const body = btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const sig = await hmacHex(secret, body);
@@ -704,9 +757,19 @@ async function resolveMuseAuth(request, env) {
   if (!singleTenantOnly && isSelfProvisionedKey(token)) {
     return { ok: true, roomName: await deriveRoomName(token), isOwner: false, kind: 'self', canPublishUpdate: false };
   }
+  // 安全修复（L8）：短期限派生令牌（?token= 场景），只许 /videokit 路由（路由层收口）。
+  const derived = await verifyDerivedToken(env, token);
+  if (derived) {
+    const rm = isValidRoomName(derived.room) ? derived.room : 'singleton';
+    return { ok: true, roomName: rm, isOwner: false, kind: 'derived', canPublishUpdate: false };
+  }
   const oauthSecret = await resolveOAuthSecret(env);
   const claims = await verifyJwtLike(oauthSecret, token);
   if (claims && claims.scope === 'mcp') {
+    // 安全修复（L7）：无 jti 的存量旧令牌拒绝；已撤销（单个/整代）拒绝。
+    if (await isOAuthTokenRevoked(env, claims)) {
+      return { ok: false, roomName: '', isOwner: false, kind: 'none', canPublishUpdate: false };
+    }
     const rm = isValidRoomName(claims.room) ? claims.room : 'singleton';
     return { ok: true, roomName: rm, isOwner: false, kind: 'oauth', canPublishUpdate: false };
   }
@@ -946,6 +1009,8 @@ export class FlowBrowserHub {
         CREATE TABLE IF NOT EXISTS video_chunks (key TEXT, idx INTEGER, data BLOB, PRIMARY KEY (key, idx));
         CREATE TABLE IF NOT EXISTS oauth_failures (ip TEXT PRIMARY KEY, count INTEGER, reset_at INTEGER);
         CREATE TABLE IF NOT EXISTS used_jti (jti TEXT PRIMARY KEY, exp INTEGER);
+        CREATE TABLE IF NOT EXISTS revoked_jti (jti TEXT PRIMARY KEY, exp INTEGER);
+        CREATE TABLE IF NOT EXISTS oauth_tokens (jti TEXT PRIMARY KEY, room TEXT, gen INTEGER, issued_at INTEGER, exp INTEGER);
         CREATE TABLE IF NOT EXISTS software_update_blobs (slot TEXT, idx INTEGER, data BLOB, PRIMARY KEY (slot, idx));
       `);
       try {
@@ -1483,7 +1548,10 @@ export class FlowBrowserHub {
     const roomName = request.headers.get('X-Flow-Room') || 'singleton';
     // 安全修复（L1/L14）：非 owner（OAuth 委托 / 多租户自备密钥）读密钥池只给掩码、
     // 写密钥字段直接拒绝；向 singleton 同步工程 blob 也只许 owner，防跨租户覆盖/删除。
-    const vkIsOwner = request.headers.get('X-Flow-Owner') === '1';
+    // 安全修复（L8）：派生令牌 scope=videokit，在本页内等同 owner 读写密钥池，
+    // 但路由层只放行 /videokit，够不到 MCP/REST/发布。有效期 ≤1 小时。
+    const vkIsOwner = request.headers.get('X-Flow-Owner') === '1'
+      || request.headers.get('X-Flow-Auth-Kind') === 'derived';
     const nowIso = () => new Date().toISOString();
     const DEFAULT_VK = {
       version: 1,
@@ -2008,6 +2076,55 @@ export class FlowBrowserHub {
       return jsonResp({ ok: true });
     }
 
+    // 安全修复（L7）：OAuth 令牌登记/撤销。代次 gen 存 kv_state，撤销全部=代次+1，
+    // 旧代次令牌全部失效；单个撤销写 revoked_jti。登记表供 owner 列出/单撤。
+    if (path.startsWith('/_internal/oauth-token') && request.headers.get('X-Flow-Internal') === '1' && request.method === 'POST') {
+      const sql = this.ctx.storage?.sql;
+      const body = await request.json().catch(() => ({}));
+      if (!sql) return jsonResp({ ok: false, error: 'no_sql' }, 500);
+      const now = Date.now();
+      try { sql.exec(`DELETE FROM revoked_jti WHERE exp < ?`, now); } catch (_) {}
+      try { sql.exec(`DELETE FROM oauth_tokens WHERE exp < ?`, now); } catch (_) {}
+      const curGen = () => {
+        const row = [...sql.exec(`SELECT v FROM kv_state WHERE k = 'oauthTokenGen'`)][0];
+        return Number(row?.v || 1) || 1;
+      };
+      if (path === '/_internal/oauth-token-register') {
+        const jti = String(body.jti || '').trim();
+        if (!jti) return jsonResp({ ok: false, error: 'missing_jti' }, 400);
+        const gen = curGen();
+        sql.exec(`INSERT OR REPLACE INTO oauth_tokens (jti, room, gen, issued_at, exp) VALUES (?, ?, ?, ?, ?)`,
+          jti, String(body.room || 'singleton').slice(0, 64), gen, now, Number(body.exp || 0) || (now + OAUTH_ACCESS_TTL_MS));
+        return jsonResp({ ok: true, gen });
+      }
+      if (path === '/_internal/oauth-token-check') {
+        const jti = String(body.jti || '').trim();
+        if (!jti || Number(body.gen) < curGen()) return jsonResp({ ok: true, revoked: true });
+        const hit = [...sql.exec(`SELECT jti FROM revoked_jti WHERE jti = ?`, jti)][0];
+        return jsonResp({ ok: true, revoked: !!hit });
+      }
+      if (path === '/_internal/oauth-token-revoke') {
+        if (body.all === true) {
+          const gen = curGen() + 1;
+          sql.exec(`INSERT OR REPLACE INTO kv_state (k, v) VALUES ('oauthTokenGen', ?)`, String(gen));
+          const n = [...sql.exec(`SELECT COUNT(*) AS c FROM oauth_tokens`)][0]?.c || 0;
+          sql.exec(`DELETE FROM oauth_tokens`);
+          return jsonResp({ ok: true, revokedAll: true, gen, count: Number(n) || 0 });
+        }
+        const jti = String(body.jti || '').trim();
+        if (!jti) return jsonResp({ ok: false, error: 'missing_jti' }, 400);
+        const row = [...sql.exec(`SELECT exp FROM oauth_tokens WHERE jti = ?`, jti)][0];
+        sql.exec(`INSERT OR REPLACE INTO revoked_jti (jti, exp) VALUES (?, ?)`, jti, Number(row?.exp || 0) || (now + OAUTH_ACCESS_TTL_MS));
+        sql.exec(`DELETE FROM oauth_tokens WHERE jti = ?`, jti);
+        return jsonResp({ ok: true, revoked: jti });
+      }
+      if (path === '/_internal/oauth-token-list') {
+        const rows = [...sql.exec(`SELECT jti, room, gen, issued_at, exp FROM oauth_tokens ORDER BY issued_at DESC LIMIT 100`)];
+        return jsonResp({ ok: true, gen: curGen(), tokens: rows.map(r => ({ jti: r.jti, room: r.room, gen: r.gen, issuedAt: r.issued_at, exp: r.exp })) });
+      }
+      return jsonResp({ ok: false, error: 'unknown' }, 404);
+    }
+
     const cloudStoreReady = !!(this.env.MUSE_FILES || this.ctx.storage?.sql);
 
     if (path === '/bridge/ping' && request.method === 'POST') {
@@ -2331,6 +2448,7 @@ export default {
         authorization_endpoint: `${origin}/oauth/authorize`,
         token_endpoint: `${origin}/oauth/token`,
         registration_endpoint: `${origin}/oauth/register`,
+        revocation_endpoint: `${origin}/api/v1/oauth/revoke`,
         response_types_supported: ['code'],
         grant_types_supported: ['authorization_code'],
         code_challenge_methods_supported: ['S256'],
@@ -2504,11 +2622,18 @@ export default {
         }
       }
       const roomName = isValidRoomName(claims.room) ? claims.room : 'singleton';
-      const accessToken = await signJwtLike(secret, { scope: 'mcp', room: roomName, exp: Date.now() + 90 * 86400000 });
+      // 安全修复（L7）：30 天有效期 + jti 登记撤销表（可单撤/整代撤销）。
+      const jti = crypto.randomUUID();
+      const exp = Date.now() + OAUTH_ACCESS_TTL_MS;
+      const reg = await oauthInternal(env, '/_internal/oauth-token-register', { jti, room: roomName, exp });
+      if (!reg || !reg.ok) {
+        return jsonResp({ error: 'server_error', error_description: 'token registry unavailable' }, 500, {}, false);
+      }
+      const accessToken = await signJwtLike(secret, { scope: 'mcp', room: roomName, jti, gen: reg.gen, iat: Date.now(), exp });
       return jsonResp({
         access_token: accessToken,
         token_type: 'Bearer',
-        expires_in: 90 * 86400
+        expires_in: OAUTH_ACCESS_TTL_MS / 1000
       }, 200, {}, false);
     }
 
@@ -2604,7 +2729,7 @@ let projects=[];
 const $=id=>document.getElementById(id);
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 $('new-date').value=new Date().toISOString().slice(0,10);
-if(autoTok)$('token').value=autoTok;
+if(autoTok){$('token').value=autoTok;try{const u=new URL(location.href);u.searchParams.delete('token');history.replaceState(null,'',u.pathname+u.search);}catch(_){}}
 function setStatus(m,err){const e=$('status');e.style.color=err?'#f87171':'#6ee7b7';e.textContent=m;}
 function apiUrl(){return location.pathname+(location.pathname.includes('?')?'&':'?')+'format=json';}
 function headers(){const h={'Content-Type':'application/json','Accept':'application/json'};const t=$('token').value.trim();if(t)h['Authorization']='Bearer '+t;return h;}
@@ -2643,6 +2768,28 @@ loadConfig();
           401,
           { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` }
         );
+      }
+      // 安全修复（L7）：OAuth 令牌撤销入口，仅 owner。POST {all:true} 撤销全部，
+      // POST {jti} 撤销单个；GET 列出当前有效令牌（供单撤选择）。
+      if (path === '/api/v1/oauth/revoke' || path === '/api/v1/oauth/tokens') {
+        if (!auth.isOwner) {
+          return jsonResp({ ok: false, error: 'Forbidden: only gateway owner can manage OAuth tokens' }, 403);
+        }
+        if (path === '/api/v1/oauth/tokens' && request.method === 'GET') {
+          const r = await oauthInternal(env, '/_internal/oauth-token-list', {});
+          return jsonResp(r && r.ok ? r : { ok: false, error: 'token registry unavailable' }, r && r.ok ? 200 : 500);
+        }
+        if (path === '/api/v1/oauth/revoke' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const r = await oauthInternal(env, '/_internal/oauth-token-revoke',
+            body.all === true ? { all: true } : { jti: String(body.jti || '') });
+          return jsonResp(r && r.ok ? r : { ok: false, error: (r && r.error) || 'revoke failed' }, r && r.ok ? 200 : 400);
+        }
+        return jsonResp({ ok: false, error: 'Method not allowed' }, 405);
+      }
+      // 安全修复（L8）：派生令牌只许 VideoKit 页，够不到 MCP/REST/发布。
+      if (auth.kind === 'derived' && path !== '/videokit') {
+        return jsonResp({ ok: false, error: 'Forbidden: derived URL token may only use the VideoKit page' }, 403);
       }
       // 安全修复（L1/L15）：OAuth 委托令牌只允许 MCP 工具路由；RELEASE_PUBLISH_TOKEN
       // 只允许软件更新 PUT/POST；软件更新发布要求 owner 或专用发布令牌。

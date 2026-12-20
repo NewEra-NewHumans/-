@@ -173,20 +173,40 @@
     const log = (lvl, name, msg) => { if (lvl === 'info') return; try { flowTasks.dispatch({ op: 'log', lvl: 'warn', msg: `RunningHub | 账号 ${name} | ${msg}`, where: 'runninghub' }); } catch (_) {} };
 
     // What the RunningHub page shows when it gets stuck (for the log).
-    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isSealed: () => false, onRekey() {}, isLocked: () => false }; // tests run without the vault
+    const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', migrateValue: async v => ({ value: v || '', migrated: false }), isSealed: () => false, onRekey() {}, isLocked: () => false }; // tests run without the vault
     // 安全（C16）：邀请码加密存 storage（与 Gemini Key 同走 BAMVault 的 V.enc，落盘为 enc1: 密文），不再明文保存；
-    // data.inviteCode 在内存与落盘都保持密文形态，用时才 V.dec 解出。V.dec 对旧版明文原样返回，天然兼容旧数据。
+    // data.inviteCode 与每账号 accounts[].invite.code 在内存与落盘都保持密文形态，用时才 V.dec 解出。
+    // V.dec 对旧版明文原样返回，天然兼容旧数据。
     const sealInviteLegacy = async () => {
-      const old = data.inviteCode;
-      if (!old || typeof old !== 'string' || V.isSealed(old)) return;
-      // 旧明文迁移：读到就转加密存；锁定状态下 V.enc 会抛错，此时保留明文、等解锁后下次 dispatch 再迁移，不阻断业务。
-      // 赋值前核对未被并发的 setInvite 改过，避免旧码覆盖新码；密文与明文相同（无 vault 的测试桩）时不重复落盘。
-      try { const sealed = await V.enc(old); if (sealed && sealed !== old && data.inviteCode === old) { data.inviteCode = sealed; await save(); } } catch (_) {}
+      // 旧明文迁移：读到就转加密存（走 vault.migrateValue，照 gemini-keys 接法）；
+      // 锁定状态下 migrateValue 原样返回，此时保留明文、等解锁后下次 dispatch 再迁移，不阻断业务。
+      // 赋值前核对未被并发的 setInvite/新结果改过，避免旧码覆盖新码。
+      let migrated = 0;
+      const sealOne = async (get, set) => {
+        const old = get();
+        if (!old || typeof old !== 'string' || V.isSealed(old)) return;
+        try {
+          const m = typeof V.migrateValue === 'function' ? await V.migrateValue(old) : { value: await V.enc(old), migrated: true };
+          if (m?.migrated && m.value && m.value !== old && get() === old) { set(m.value); migrated++; }
+        } catch (_) {}
+      };
+      await sealOne(() => data.inviteCode, v => { data.inviteCode = v; });
+      // 安全（C16 补漏）：每账号已绑定/已尝试的邀请码此前明文存 accounts[].invite.code，一并迁移。
+      for (const r of Object.values(data.accounts)) {
+        if (r?.invite?.code) await sealOne(() => r.invite?.code, v => { if (r.invite) r.invite.code = v; });
+      }
+      if (migrated) await save();
     };
     // 锁定/解不开时返回空，绝不把密文当邀请码交给界面或备份
     const invitePlain = async () => { try { return await V.dec(data.inviteCode || ''); } catch (_) { return ''; } };
+    const inviteCodePlain = async code => { try { return await V.dec(code || ''); } catch (_) { return ''; } };
     // 主密码开启 / 更换时跟着重新加密（与 gemini-keys 一致），否则换钥后邀请码解不开
-    V.onRekey(async t => { await loaded; if (data.inviteCode) data.inviteCode = await t(data.inviteCode); await save(); });
+    V.onRekey(async t => {
+      await loaded;
+      if (data.inviteCode) data.inviteCode = await t(data.inviteCode);
+      for (const r of Object.values(data.accounts)) if (r?.invite?.code) r.invite.code = await t(r.invite.code);
+      await save();
+    });
     // 以前版本存下的 RunningHub API Key 一律清除（不再使用）
     loaded.then(async () => {
       let n = 0;
@@ -228,7 +248,12 @@
             if (googleDone && !skip) throw Object.assign(Error('RunningHub 网站响应失败（Google 已通过，网站没有完成登录），请稍后重试' + await rhSnapshot(tab.id)), { later: true });
             const [res] = await api.tabs.executeScript(tab.id, { code: `(${rhPageStep.toString()})(${JSON.stringify({ skip, invite: job === 'points' ? '' : inviteCode, onlyPoints: job === 'points' })})`, runAt: 'document_end' }).catch(e => [{ waiting: true, step: String(e.message || e) }]);
             if (res && res.done) {
-              if (res.invite) r.invite = { ...res.invite, at: Date.now() };
+              if (res.invite) {
+                // 安全（C16 补漏）：页面回传的每账号邀请码加密后才落盘；锁定加密失败时宁可不存码也不落明文。
+                let sealedCode = '';
+                try { sealedCode = res.invite.code ? await V.enc(String(res.invite.code).slice(0, 40)) : ''; } catch (_) { sealedCode = ''; }
+                r.invite = { ...res.invite, code: sealedCode, at: Date.now() };
+              }
               if (res.points != null && Number.isFinite(res.points)) Object.assign(r, { points: res.points, wallet: Number.isFinite(res.wallet) ? res.wallet : null, pointsAt: Date.now() });
               {
                 const st = r.invite && r.invite.state, why = { invalid: '邀请码无效', self: '不能填自己的邀请码', error: '填写邀请码出错' }[st];
@@ -291,7 +316,11 @@
             ? [...data.selectedAccounts]
             : Object.keys(data.accounts).filter(id => data.accounts[id].selected !== false);
           const selSet = new Set(selectedAccounts);
-          for (const [id, r] of Object.entries(data.accounts)) view[id] = { ...r, selected: hasSelected ? selSet.has(id) : r.selected !== false, concurrency: normRhConcurrency(r.concurrency) };
+          for (const [id, r] of Object.entries(data.accounts)) {
+            view[id] = { ...r, selected: hasSelected ? selSet.has(id) : r.selected !== false, concurrency: normRhConcurrency(r.concurrency) };
+            // 安全（C16 补漏）：落盘的每账号邀请码是密文，对外（界面/备份）解密返回，与旧行为一致；锁定返回空码不泄密文。
+            if (r.invite) view[id].invite = { ...r.invite, code: await inviteCodePlain(r.invite.code) };
+          }
           for (const id of selectedAccounts) { if (!view[id]) view[id] = { selected: true, concurrency: 1 }; }
           return { accounts: view, selectedAccounts, hasSelected, running: [...running], waiting: [...queue], inviteCode: await invitePlain() }; // 落盘是密文，对外（界面/备份）仍返回明文，与旧行为一致
         }

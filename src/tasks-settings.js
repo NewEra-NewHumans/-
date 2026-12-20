@@ -116,6 +116,15 @@
           { label: '网络排障说明', run: () => showNetTroubleshootGuide() },
           ...(museCfg.workerUrl ? [{ label: '重置密钥', danger: true, run: () => resetMuseKey() }] : [])
         ] },
+      // 安全（L7/L8）：撤销 OAuth 委托授权；VideoKit 页用 1 小时派生令牌链接，
+      // 主密钥不再进 URL。
+      { type: 'action', label: 'OAuth 委托授权与临时链接',
+        show: () => !!museCfg.workerUrl,
+        note: '撤销后已授权的 AI 客户端须重新走 OAuth 授权（令牌有效期 30 天）。VideoKit 临时链接 1 小时有效，过期重新复制。',
+        buttons: [
+          { label: '撤销全部 OAuth 授权', danger: true, run: () => revokeAllOAuth() },
+          { label: '复制 VideoKit 临时链接', run: () => copyVideokitDerivedLink() }
+        ] },
       { type: 'choice', label: '远程任务视频交付方式',
         choices: [['cloud', '云端直达（推荐）'], ['both', '云端+本地双存'], ['local', '仅存本地']],
         note: () => museCfg.defaultDeliveryMode === 'cloud'
@@ -183,7 +192,16 @@
           ];
         },
         // 安全（L4）：明示更新包签名校验状态，未配置发布公钥时只靠同源 SHA-256。
-        note: () => museCfg.updateSignatureNote || '' }
+        note: () => museCfg.updateSignatureNote || '' },
+      // 安全（签名密钥）：本地生成 Ed25519 发布签名密钥，私钥加密存本机不导出，
+      // 公钥自动填入验签设置；此后「上传发布新版」自动签名。
+      { type: 'action', label: '发布签名密钥',
+        value: () => museCfg.hasUpdateSigningKey
+          ? '✅ 本机已持有签名私钥（加密保存），发布更新将自动签名并启用验签'
+          : (museCfg.updatePublicKeySet ? '已填发布公钥（验签已启用），本机无签名私钥' : '未生成：更新包仅靠同源 SHA-256 校验'),
+        note: '生成后私钥只加密保存在本机密码库、不导出明文；重新生成会使旧签名失效，已发布包须重新签名发布。',
+        button: () => museCfg.hasUpdateSigningKey ? '重新生成签名密钥' : '生成发布签名密钥',
+        run: () => generateSigningKey() }
     ] }
   ];
   const val = v => (typeof v === 'function' ? v() : v);
@@ -612,7 +630,7 @@
     !!m?.connected, !!m?.deploying, m?.deployStatus || '', m?.lastError || '',
     m?.workerUrl || '', m?.apiKeyPreview || '', m?.defaultDeliveryMode || '',
     m?.autoUpdate === true, m?.instanceMode || '', m?.mcpKeyWarning || '', m?.keyResetWarning || '',
-    m?.updateSignatureNote || '',
+    m?.updateSignatureNote || '', !!m?.hasUpdateSigningKey, !!m?.updatePublicKeySet,
     m?.softwareUpdate?.hasUpdate || false, m?.softwareUpdate?.applying || false,
     m?.softwareUpdate?.pendingIdleApply || false, m?.softwareUpdate?.pendingConfirm || false,
     m?.softwareUpdate?.latest?.version || ''
@@ -742,6 +760,43 @@
       toast(e.message || String(e), true);
     }
   }
+  // 安全（L7）：撤销全部 OAuth 委托授权（二次确认，防误点断开所有 AI 客户端）。
+  async function revokeAllOAuth() {
+    const ok = await Tk.ask('撤销全部 OAuth 委托授权？\n\n已通过 OAuth 授权连接的 AI 客户端将立即失效，须重新走授权流程。连接码（MCP 密钥）不受影响。', '撤销全部', true);
+    if (!ok) return;
+    try {
+      const r = await museCall('revokeOAuthTokens', { all: true });
+      toast(`✅ 已撤销全部 OAuth 授权${r?.count ? `（${r.count} 个令牌）` : ''}，客户端需重新授权`);
+    } catch (e) {
+      toast(e.message || String(e), true);
+    }
+  }
+  // 安全（L8）：复制 1 小时有效的 VideoKit 派生令牌链接，主密钥不进 URL。
+  async function copyVideokitDerivedLink() {
+    try {
+      const r = await museCall('createDerivedUrlToken', { ttlMinutes: 60 });
+      await navigator.clipboard.writeText(r.url);
+      toast('✅ 已复制 VideoKit 临时链接（1 小时有效，过期重新复制）');
+    } catch (e) {
+      toast(e.message || String(e), true);
+    }
+  }
+  // 安全（签名密钥）：生成/重新生成发布签名密钥；已有密钥时二次确认旧签名失效。
+  async function generateSigningKey() {
+    try {
+      let r = await museCall('generateUpdateSigningKey', {});
+      if (r?.needsConfirm) {
+        const ok = await Tk.ask(r.warning + '\n\n确定生成新密钥替换旧密钥？', '生成新密钥', true);
+        if (!ok) return;
+        r = await museCall('generateUpdateSigningKey', { confirmReplace: true });
+      }
+      museCfg = await museCall('state').catch(() => museCfg);
+      await Tk.renderSettings();
+      toast('✅ 发布签名密钥已生成：私钥加密保存在本机，公钥已启用验签，发布更新将自动签名');
+    } catch (e) {
+      toast(e.message || String(e), true);
+    }
+  }
   async function publishCloudSoftwareUpdate() {
     const inp = document.createElement('input');
     inp.type = 'file';
@@ -750,7 +805,7 @@
       const file = inp.files?.[0];
       if (!file) return;
       const metaVals = await form('上传发布云端更新包', [
-        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.5', placeholder: '1.6.9.5' },
+        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.6', placeholder: '1.6.9.6' },
         { label: '更新说明（可选）', type: 'text', value: '', placeholder: '简要说明更新内容' }
       ], '校验并上传', {
         text: `已选文件：${file.name}`,

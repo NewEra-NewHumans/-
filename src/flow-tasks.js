@@ -187,7 +187,7 @@ function createFlowTasks(api, runner, deps = {}) {
   }
   const saveAccounts = () => DB.set('accounts', accounts);
   // Passwords and 2FA keys come from BAMKeePassVault (.kdbx) first, with legacy BAMVault fallback.
-  const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', isSealed: () => false, onRekey() {}, isLocked: () => false }; // tests run without the vault
+  const V = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', migrateValue: async v => ({ value: v || '', migrated: false }), isSealed: () => false, onRekey() {}, isLocked: () => false }; // tests run without the vault
   const kpVault = () => root.__bamKeePassVaultInstance || null;
   const isVaultLocked = () => {
     const kp = kpVault();
@@ -207,14 +207,45 @@ function createFlowTasks(api, runner, deps = {}) {
         };
       }
     }
-    return { ...a, password: await V.dec(a.password), twoFactorCode: await V.dec(a.twoFactorCode) };
+    // 安全（C7）：读到旧版明文密码/2FA 当场回写加密（照 gemini-keys 的 readKey 接法）。
+    // a 可能是 accountInfo 传的副本，迁移必须落在 accounts 里的存量对象上才真正落盘；
+    // vault 锁定时 migrateValue 原样返回，解锁后下次读取/dispatch 再补迁，不阻断登录流程。
+    const stored = (id && accounts[id]) || a;
+    if (stored && typeof V.migrateValue === 'function') {
+      let migrated = 0;
+      for (const f of ['password', 'twoFactorCode']) {
+        if (stored[f] && !V.isSealed(stored[f])) {
+          const m = await V.migrateValue(stored[f]).catch(() => null);
+          if (m?.migrated) { stored[f] = m.value; migrated++; }
+        }
+      }
+      if (migrated) await saveAccounts().catch(() => {});
+    }
+    return { ...a, password: await V.dec(stored?.password ?? a.password), twoFactorCode: await V.dec(stored?.twoFactorCode ?? a.twoFactorCode) };
   };
+  // 安全（C7）：旧版明文密码/2FA 批量迁移。逐项走 migrateValue：锁定/单项失败只跳过该项，
+  // 不像旧实现那样 V.enc 一抛错整批中断且之后永不重试；dispatch 入口发现明文残留会再触发。
+  let sealingSecrets = null;
   async function sealSecrets() {
-    await V.ready;
-    let n = 0;
-    for (const a of Object.values(accounts)) for (const f of ['password', 'twoFactorCode']) if (a && a[f] && !V.isSealed(a[f])) { a[f] = await V.enc(a[f]); n++; }
-    if (n) { await saveAccounts(); lg('info', 'background', null, null, `已加密保存 ${n} 项密码/2FA`); }
+    if (sealingSecrets) return sealingSecrets;
+    sealingSecrets = (async () => {
+      await V.ready;
+      let n = 0;
+      for (const a of Object.values(accounts)) {
+        for (const f of ['password', 'twoFactorCode']) {
+          if (!a || !a[f] || V.isSealed(a[f])) continue;
+          const m = typeof V.migrateValue === 'function'
+            ? await V.migrateValue(a[f]).catch(() => null)
+            : { value: await V.enc(a[f]).catch(() => null), migrated: true };
+          if (m?.migrated && m.value) { a[f] = m.value; n++; }
+        }
+      }
+      if (n) { await saveAccounts(); lg('info', 'background', null, null, `已加密保存 ${n} 项密码/2FA`); }
+      return n;
+    })().finally(() => { sealingSecrets = null; });
+    return sealingSecrets;
   }
+  const hasPlainSecrets = () => Object.values(accounts).some(a => a && ['password', 'twoFactorCode'].some(f => a[f] && !V.isSealed(a[f])));
   V.onRekey(async t => { for (const a of Object.values(accounts)) for (const f of ['password', 'twoFactorCode']) if (a && a[f]) a[f] = await t(a[f]); await saveAccounts(); });
   function notify() {
     clearTimeout(notifyTimer);
@@ -1619,6 +1650,8 @@ function createFlowTasks(api, runner, deps = {}) {
   }
   async function dispatch(msg) {
     await loaded;
+    // 安全（C7）：启动时 vault 锁定漏迁的旧明文密码/2FA，解锁后第一次操作时补迁（无明文残留时为廉价检查）。
+    if (hasPlainSecrets()) sealSecrets().catch(() => {});
     switch (msg.op) {
       case 'state': return state();
       case 'runInfo': return { running: !!settings.running, total: globalBusyCount() };

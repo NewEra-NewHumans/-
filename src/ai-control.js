@@ -1190,8 +1190,8 @@
       }
 
       const ver = (api && api.runtime && typeof api.runtime.getManifest === 'function')
-        ? (api.runtime.getManifest()?.version || '1.6.9.5')
-        : '1.6.9.5';
+        ? (api.runtime.getManifest()?.version || '1.6.9.6')
+        : '1.6.9.6';
 
       return {
         ok: true,
@@ -1232,7 +1232,7 @@
 
     async function handleGetAiDocs(isRemote = true) {
       const schema = await handleGetSchema({}, isRemote);
-      const ver = schema.version || '1.6.9.5';
+      const ver = schema.version || '1.6.9.6';
       const [multiSkill, mvSkill] = await Promise.all([
         readLiveSkillFile('h3-multi-skill.md'),
         readLiveSkillFile('h3-mv-skill.md')
@@ -2926,6 +2926,96 @@
 
     const VK_HUB_KV_KEY = 'videokit_hub_local_v1';
     const VK_PROJ_PREFIX = 'vk_proj_';
+    // 安全（明文迁移）：VideoKit hub 密钥表本地落盘改加密存（每条 enc1:，照 vault 机制）。
+    // 内存/对外（本地 helper 响应、owner 云同步）仍是明文，维持原有行为；
+    // 只有 DB 里的副本是密文。旧明文读时自动迁移回写；vault 锁定时不落明文、
+    // 也不把密文当密钥外发（解不开的字段内存里置空并标记 keysLocked，保存时保留原密文不覆盖）。
+    const VK_KEY_FIELDS = ['groq_keys', 'gladia_keys', 'deepgram_keys', 'gemini_keys', 'gemini_tts_keys', 'elevenlabs_keys'];
+    const VkV = root.BAMVault || { ready: Promise.resolve(), enc: async v => v || '', dec: async v => v || '', migrateValue: async v => ({ value: v || '', migrated: false }), isSealed: () => false, isLocked: () => false };
+    const vkIsSealed = v => typeof VkV.isSealed === 'function' ? VkV.isSealed(v) : String(v || '').startsWith('enc1:');
+
+    // 明文 hub -> 落盘副本（密钥逐条加密）。加密失败（锁定）抛错，由调用方决定保留旧密文。
+    async function sealVkHubForStore(hub) {
+      const out = { ...hub };
+      delete out.keysLocked;
+      for (const f of VK_KEY_FIELDS) {
+        const list = normalizeVkKeyList(hub[f]);
+        const sealed = [];
+        for (const k of list) sealed.push(vkIsSealed(k) ? k : await VkV.enc(k));
+        out[f] = sealed;
+      }
+      return out;
+    }
+
+    // 落盘副本 -> 明文 hub。返回 {hub, migrated}：migrated=true 表示存量有明文条目需回写。
+    async function unsealVkHubFromStore(saved) {
+      const hub = { ...saved };
+      let migrated = false;
+      let keysLocked = false;
+      for (const f of VK_KEY_FIELDS) {
+        const list = Array.isArray(saved[f]) ? saved[f] : [];
+        const plain = [];
+        for (const k of list) {
+          const s = String(k || '').trim();
+          if (!s) continue;
+          if (vkIsSealed(s)) {
+            try { plain.push(await VkV.dec(s)); }
+            catch (_) { keysLocked = true; } // 锁定/解不开：不把密文当密钥用
+          } else {
+            plain.push(s);
+            migrated = true; // 旧明文条目
+          }
+        }
+        hub[f] = [...new Set(plain.filter(Boolean))];
+      }
+      if (keysLocked) hub.keysLocked = true;
+      return { hub, migrated };
+    }
+
+    // 落盘：加密后写 DB。锁定无法加密时保留 DB 里原有密文字段，只更新其余字段，绝不落明文。
+    async function persistVkHub(hub) {
+      if (!DB || typeof DB.set !== 'function') return;
+      // keysLocked 时内存密钥表是空的（解不开），直接加密落盘会把原密文清掉，必须走保留路径。
+      if (!hub.keysLocked) {
+        try {
+          await DB.set(VK_HUB_KV_KEY, await sealVkHubForStore(hub));
+          return;
+        } catch (_) { /* 锁定无法加密，落入保留路径 */ }
+      }
+      const prev = (typeof DB.get === 'function') ? await DB.get(VK_HUB_KV_KEY).catch(() => null) : null;
+      const out = { ...hub };
+      delete out.keysLocked;
+      for (const f of VK_KEY_FIELDS) {
+        const list = normalizeVkKeyList(hub[f]);
+        if (!list.length) { out[f] = (prev && Array.isArray(prev[f])) ? prev[f] : []; continue; }
+        try {
+          const sealed = [];
+          for (const k of list) sealed.push(vkIsSealed(k) ? k : await VkV.enc(k));
+          out[f] = sealed;
+        } catch (_) {
+          out[f] = (prev && Array.isArray(prev[f])) ? prev[f] : []; // 加密不了就不落明文、保留原密文
+        }
+      }
+      await DB.set(VK_HUB_KV_KEY, out).catch(() => {});
+    }
+
+    // vault 换钥匙时 hub 密文一并重加密（与 mcp-bridge/gdrive 的 onRekey 同口径）。
+    if (typeof VkV.onRekey === 'function' && !root.__bamVkRekeyHooked) {
+      root.__bamVkRekeyHooked = true;
+      VkV.onRekey(async t => {
+        if (!DB || typeof DB.get !== 'function' || typeof DB.set !== 'function') return;
+        const saved = await DB.get(VK_HUB_KV_KEY).catch(() => null);
+        if (!saved || typeof saved !== 'object') return;
+        let dirty = false;
+        for (const f of VK_KEY_FIELDS) {
+          if (!Array.isArray(saved[f])) continue;
+          const next = [];
+          for (const k of saved[f]) { next.push(k ? await t(String(k)) : k); dirty = true; }
+          saved[f] = next;
+        }
+        if (dirty) await DB.set(VK_HUB_KV_KEY, saved);
+      });
+    }
 
     function randomVkHex32() {
       const b = new Uint8Array(16);
@@ -3027,14 +3117,18 @@
         : (Array.isArray(saved.daily_projects) ? saved.daily_projects : []);
       const cleanList = rawList.map(sanitizeVkProject).filter(Boolean).slice(0, 200);
       const ts = String(saved.updatedAt || saved.updated_at || def.updatedAt);
-      return {
+      const { hub: unsealed, migrated } = await unsealVkHubFromStore(saved);
+      const hub = {
         ...def,
-        ...saved,
+        ...unsealed,
         updatedAt: ts,
         updated_at: ts,
         projects: cleanList,
         daily_projects: cleanList
       };
+      // 旧明文条目：解锁状态下立即回写密文；锁定时 persistVkHub 保留原样不落新明文。
+      if (migrated && !hub.keysLocked) await persistVkHub(hub).catch(() => {});
+      return hub;
     }
 
     async function saveLocalVkHub(patch) {
@@ -3052,9 +3146,7 @@
         projects: cleanList,
         daily_projects: cleanList
       };
-      if (DB && typeof DB.set === 'function') {
-        await DB.set(VK_HUB_KV_KEY, next);
-      }
+      await persistVkHub(next);
       return next;
     }
 
@@ -3145,9 +3237,7 @@
             projects: mergedList.slice(0, 200),
             daily_projects: mergedList.slice(0, 200)
           };
-          if (DB && typeof DB.set === 'function') {
-            await DB.set(VK_HUB_KV_KEY, hub).catch(() => {});
-          }
+          await persistVkHub(hub).catch(() => {});
         }
         return {
           status: '200 OK',
@@ -3350,7 +3440,7 @@
             projects: rawProjects ? rawProjects.map(sanitizeVkProject).filter(Boolean).slice(0, 200) : current.projects
           };
           const saved = await saveLocalVkHub(next);
-          await callCloudHubVideoKit('POST', {
+          const cloudPayload = {
             action: 'update_config',
             primary_transcription: saved.primary_transcription,
             gemini_model: saved.gemini_model,
@@ -3361,7 +3451,13 @@
             gemini_tts_keys: saved.gemini_tts_keys,
             elevenlabs_keys: saved.elevenlabs_keys,
             daily_projects: saved.daily_projects
-          }, 8000);
+          };
+          // 安全（明文迁移）：本地密钥解不开（锁定）时，未显式传入的字段不向云端同步，
+          // 避免用空表覆盖云端密钥池；显式传入的新密钥仍按原行为同步（owner 通道明文）。
+          if (current.keysLocked) {
+            for (const f of VK_KEY_FIELDS) if (body[f] === undefined) delete cloudPayload[f];
+          }
+          await callCloudHubVideoKit('POST', cloudPayload, 8000);
           return {
             status: '200 OK',
             data: {
