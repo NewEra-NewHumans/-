@@ -166,19 +166,23 @@
           : '默认关闭。开启后启动及每 4 小时自动检测新版本；发现更新只提示待确认，须在下方点「立即无感升级」确认后才安装，不再后台无感热装',
         get: () => museCfg.autoUpdate === true,
         set: async v => { museCfg = await museCall('saveConfig', { autoUpdate: !!v }); Tk.renderSettings(); } },
+      { type: 'switch', label: '检查上游原作者版本',
+        note: '默认关闭。更新源已切换为 GitHub 官方发布（NewEra-NewHumans/-）；开启后还会检查原作者更新源，收到的原作者版本升级会覆盖本分支的 Google Vids 与安全修复功能，慎开。',
+        get: () => museCfg.checkUpstreamUpdate === true,
+        set: async v => { museCfg = await museCall('saveConfig', { checkUpstreamUpdate: !!v }); Tk.renderSettings(); } },
       { type: 'action', label: '云端自动更新',
         value: () => {
           const u = museCfg.softwareUpdate;
           if (u?.applying) return '🔄 正在校验 SHA-256 并执行本机无感热升级…';
           if (u?.lastApplyError) return `⚠️ 上次热升级未完成：${u.lastApplyError}`;
           if (u?.pendingIdleApply && u?.latest) return `⏳ 已就绪 v${u.latest.version}，正等待当前任务/已解锁密码库安全空闲后自动热升级`;
-          if (u?.pendingConfirm && u?.latest) return `🟡 有更新待确认：v${u.latest.version} 已就绪，点「立即无感升级」确认后安装`;
+          if (u?.pendingConfirm && u?.latest) return `🟡 有更新待确认：v${u.latest.version}（${u.latest.sourceLabel || '云端'}）已就绪，点「立即无感升级」确认后安装`;
           if (u?.hasUpdate && u?.latest) {
             const kind = u.latest.isHotfixPatch ? `热修复补丁 v${u.latest.version}` : `新版本 v${u.latest.version}`;
-            return `🟢 发现${kind}（${u.latest.notes || u.latest.filename || '可一键无感升级'}）`;
+            return `🟢 发现${kind}（来源：${u.latest.sourceLabel || '云端'}${u.latest.notes ? '，' + u.latest.notes : ''}）`;
           }
-          if (u?.latest) return `✅ 已是最新（云端 v${u.latest.version}）`;
-          return '已接入官方与私人云双通道自动更新源';
+          if (u?.latest) return `✅ 已是最新（${u.latest.sourceLabel || '云端'} v${u.latest.version}）`;
+          return '更新源：GitHub 官方发布 + 私人云网关（原作者上游默认关）';
         },
         buttons: () => {
           const u = museCfg.softwareUpdate;
@@ -192,7 +196,7 @@
           ];
         },
         // 安全（L4）：明示更新包签名校验状态，未配置发布公钥时只靠同源 SHA-256。
-        note: () => museCfg.updateSignatureNote || '' },
+        note: () => [museCfg.updateSourceNote || '', museCfg.updateSignatureNote || ''].filter(Boolean).join('\n') },
       // 安全（签名密钥）：本地生成 Ed25519 发布签名密钥，私钥加密存本机不导出，
       // 公钥自动填入验签设置；此后「上传发布新版」自动签名。
       { type: 'action', label: '发布签名密钥',
@@ -629,7 +633,7 @@
   const museStateSig = m => JSON.stringify([
     !!m?.connected, !!m?.deploying, m?.deployStatus || '', m?.lastError || '',
     m?.workerUrl || '', m?.apiKeyPreview || '', m?.defaultDeliveryMode || '',
-    m?.autoUpdate === true, m?.instanceMode || '', m?.mcpKeyWarning || '', m?.keyResetWarning || '',
+    m?.autoUpdate === true, m?.checkUpstreamUpdate === true, m?.instanceMode || '', m?.mcpKeyWarning || '', m?.keyResetWarning || '',
     m?.updateSignatureNote || '', !!m?.hasUpdateSigningKey, !!m?.updatePublicKeySet,
     m?.softwareUpdate?.hasUpdate || false, m?.softwareUpdate?.applying || false,
     m?.softwareUpdate?.pendingIdleApply || false, m?.softwareUpdate?.pendingConfirm || false,
@@ -720,7 +724,7 @@
       const r = await museCall('checkSoftwareUpdate');
       museCfg = await museCall('state').catch(() => museCfg);
       await Tk.renderSettings();
-      if (r.hasUpdate && r.latest) toast(`🟢 发现云端新版本 v${r.latest.version}，可点击「立即无感升级」`);
+      if (r.hasUpdate && r.latest) toast(`🟢 发现新版本 v${r.latest.version}（${r.latest.sourceLabel || '云端'}），可点击「立即无感升级」`);
       else if (r.latest) toast(`当前已是最新版本（云端 v${r.latest.version}）`);
       else toast('云端暂未发布更新包');
     } catch (e) {
@@ -805,7 +809,7 @@
       const file = inp.files?.[0];
       if (!file) return;
       const metaVals = await form('上传发布云端更新包', [
-        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.6', placeholder: '1.6.9.6' },
+        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.7', placeholder: '1.6.9.7' },
         { label: '更新说明（可选）', type: 'text', value: '', placeholder: '简要说明更新内容' }
       ], '校验并上传', {
         text: `已选文件：${file.name}`,

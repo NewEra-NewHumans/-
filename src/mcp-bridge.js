@@ -4,7 +4,83 @@
 
   const KV_MUSE_CFG = 'museBridgeConfig';
   const DEFAULT_GATEWAY_URL = '';
-  const DEFAULT_UPDATE_FEED_URL = 'https://huohu-mcp-3fd784.fb-muse-dad32d.workers.dev/release/latest';
+  // 更新源（v1.6.9.7）：默认改查用户自己的 GitHub 仓库 Release（仓库名是单个连字符）。
+  // 原作者公开更新源保留代码但默认关闭（cfg.checkUpstreamUpdate），不再启动外联、
+  // 不再挂原作者版本绿标；私人网关更新通道不变。
+  const GITHUB_UPDATE_API_URL = 'https://api.github.com/repos/NewEra-NewHumans/-/releases/latest';
+  const GITHUB_RELEASE_DOWNLOAD_PREFIX = 'https://github.com/NewEra-NewHumans/-/releases/download/';
+  const UPSTREAM_UPDATE_FEED_URL = 'https://huohu-mcp-3fd784.fb-muse-dad32d.workers.dev/release/latest';
+  const DEFAULT_UPDATE_FEED_URL = UPSTREAM_UPDATE_FEED_URL;
+
+  function compareVersionStrings(a, b) {
+    const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length);
+    for (let i = 0; i < len; i++) {
+      const va = pa[i] || 0;
+      const vb = pb[i] || 0;
+      if (va !== vb) return va - vb;
+    }
+    return 0;
+  }
+
+  // GitHub 资产完整性：优先资产 digest（sha256:<hex>，GitHub 服务端计算）；
+  // 缺失时从 release body 里按文件名/标签找 SHA-256 行。
+  function githubAssetSha256(asset, body) {
+    const digest = String(asset?.digest || '').trim().toLowerCase();
+    const dm = digest.match(/^sha256:([0-9a-f]{64})$/);
+    if (dm) return dm[1];
+    const name = String(asset?.name || '');
+    const lines = String(body || '').split(/\r?\n/);
+    for (const line of lines) {
+      if (name && line.includes(name)) {
+        const m = line.toLowerCase().match(/\b[0-9a-f]{64}\b/);
+        if (m) return m[0];
+      }
+    }
+    if (/\.exe$/i.test(name)) {
+      for (const line of lines) {
+        if (/更新包/.test(line)) {
+          const m = line.toLowerCase().match(/\b[0-9a-f]{64}\b/);
+          if (m) return m[0];
+        }
+      }
+    }
+    const all = String(body || '').toLowerCase().match(/\b[0-9a-f]{64}\b/g) || [];
+    return all.length === 1 ? all[0] : '';
+  }
+
+  // 解析 GitHub latest release 为更新候选。资产挑选：热更新只认 xpi
+  // （applySoftwareUpdate 对非 xpi 直接拒绝），故优先 flow-ext-v<版本>.xpi；
+  // 无 xpi 时退到更新包 exe（净化名 -.-v<版本>.exe 或含 update 的 exe）供下载覆盖安装。
+  // 下载地址只认本仓库 releases/download 前缀，防 API 响应被污染时跳外站。
+  function parseGithubReleaseCandidate(data) {
+    const version = String(data?.tag_name || '').replace(/^v/i, '').trim();
+    if (!/^\d+(\.\d+)+$/.test(version) || data?.draft) return null;
+    const assets = (Array.isArray(data.assets) ? data.assets : []).filter(a =>
+      a && String(a.browser_download_url || '').startsWith(GITHUB_RELEASE_DOWNLOAD_PREFIX));
+    const byName = re => assets.find(a => re.test(String(a.name || '')));
+    const escVer = version.replace(/\./g, '\\.');
+    const asset =
+      byName(new RegExp(`^flow-ext-v?${escVer}\\.xpi$`, 'i')) ||
+      byName(/^flow-ext-.*\.xpi$/i) ||
+      byName(/^-\.-v.*\.exe$/i) ||
+      assets.find(a => /update/i.test(String(a.name || '')) && /\.exe$/i.test(String(a.name || ''))) ||
+      null;
+    if (!asset) return null;
+    return {
+      version,
+      filename: String(asset.name || ''),
+      downloadUrl: String(asset.browser_download_url || ''),
+      sha256: githubAssetSha256(asset, data.body),
+      signature: '',
+      source: 'github',
+      sourceLabel: 'GitHub 官方发布',
+      htmlUrl: String(data.html_url || ''),
+      notes: String(data.name || '').trim(),
+      authHeader: ''
+    };
+  }
   const CF_CLIENT_ID = '54d11594-84e4-41aa-b438-e81b8fa78ee7';
   const CF_OAUTH_SCOPES = 'account:read user:read workers:write workers_scripts:write workers_kv:write workers_routes:write workers_tail:read d1:write pages:write offline_access';
 
@@ -86,6 +162,8 @@
       // 安全修复（L4）：自动热装默认关。存量用户已显式开启（cfg 里存了 true）的保留，
       // 从未设置过的走此默认值 false；手动检查更新不受影响。
       autoUpdate: false,
+      // 更新源（v1.6.9.7）：原作者公开更新源默认关，只查 GitHub + 私人网关。
+      checkUpstreamUpdate: false,
       updateFeedUrl: DEFAULT_UPDATE_FEED_URL,
       // 安全修复（L4）：发布方 Ed25519 公钥（base64，raw 32 字节或 SPKI），用户自行填入，
       // 代码不硬编码任何公钥/私钥。未填时仅 SHA-256 校验，界面明示未启用签名校验。
@@ -273,6 +351,8 @@
         defaultDeliveryMode: cfg.defaultDeliveryMode || 'cloud',
         storeInMuseServer: cfg.storeInMuseServer !== false,
         autoUpdate: cfg.autoUpdate === true,
+        checkUpstreamUpdate: cfg.checkUpstreamUpdate === true,
+        updateSourceNote: '更新源：GitHub 官方发布（NewEra-NewHumans/-）' + (cfg.checkUpstreamUpdate === true ? ' + 原作者上游（已手动开启）' : '') + '；私人网关通道不变。',
         updateFeedUrl: cfg.updateFeedUrl || DEFAULT_UPDATE_FEED_URL,
         // 安全修复（L3/L4）：界面明示 MCP 密钥待部署与签名校验状态。
         hasMcpApiKey: !!(cfg.mcpApiKey || unlockedSecrets.mcpApiKey),
@@ -284,8 +364,8 @@
         // 安全修复（签名密钥）：本机是否持有发布签名私钥（只报有无，永不外泄内容）。
         hasUpdateSigningKey: !!cfg.updateSigningPrivateKey,
         updateSignatureNote: String(cfg.updatePublicKey || '').trim()
-          ? '已启用 Ed25519 签名校验：更新包须带发布方签名（对 SHA-256 十六进制串签名，base64），验签失败拒绝安装。'
-          : '未启用签名校验：当前仅 SHA-256 校验（哈希与包同源下发）。可在设置填入发布方 Ed25519 公钥（base64）启用验签。',
+          ? '已启用 Ed25519 签名校验：私人网关/上游通道更新包须带发布方签名，验签失败拒绝安装；GitHub 通道以 GitHub 资产 digest（SHA-256）校验为准、签名可选（带签名时仍验签）。'
+          : '未启用签名校验：GitHub 通道以 GitHub 资产 digest（SHA-256）校验为准。可在设置生成/填入发布方 Ed25519 公钥启用验签（私人网关通道）。',
         // 安全修复（L9）：重置密钥后旧密钥在重新部署网关前仍有效，界面据此明示。
         keyResetPendingRedeploy: !!cfg.keyResetPendingRedeploy,
         keyResetWarning: cfg.keyResetPendingRedeploy
@@ -323,6 +403,7 @@
         next.updatePublicKey = pk;
       }
       if (patch.autoUpdate !== undefined) next.autoUpdate = !!patch.autoUpdate;
+      if (patch.checkUpstreamUpdate !== undefined) next.checkUpstreamUpdate = !!patch.checkUpstreamUpdate;
       // 安全修复（签名密钥）：发布签名私钥只以 vault 加密形态存 cfg（enc1:），
       // 不进 publicState/日志/连接码；主密码模式下生成与签名都要求已解锁。
       if (patch.updateSigningPrivateKey !== undefined) {
@@ -890,7 +971,7 @@
           Authorization: `Bearer ${bridgeSecret}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.6' }),
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.7' }),
         signal: AbortSignal.timeout(12000)
       });
       let r;
@@ -933,17 +1014,7 @@
       return { ok: true, r2Available: !!data.r2Available, mcpUrl: `${base}/mcp` };
     }
 
-    function compareVersions(a, b) {
-      const pa = String(a || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
-      const pb = String(b || '').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
-      const len = Math.max(pa.length, pb.length);
-      for (let i = 0; i < len; i++) {
-        const va = pa[i] || 0;
-        const vb = pb[i] || 0;
-        if (va !== vb) return va - vb;
-      }
-      return 0;
-    }
+    function compareVersions(a, b) { return compareVersionStrings(a, b); }
 
     async function sha256HexFromBuf(buf) {
       const digest = await crypto.subtle.digest('SHA-256', buf);
@@ -958,7 +1029,7 @@
     async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
       await loaded;
       await ensureHostBootstrap({ refreshSha: true });
-      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.6';
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.7';
       const candidates = [];
       let lastCheckErr = null;
       const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
@@ -1004,7 +1075,31 @@
         }
       }
 
-      if (feedUrl && !(sameOriginAsPrivate && candidates.length > 0)) {
+      // GitHub 官方发布通道（默认更新源）：失败只记一条日志静默降级，
+      // 不刷屏、不挡私人网关候选；手动检查且无任何候选时才把错误抛给界面。
+      try {
+        const rg = await fetch(GITHUB_UPDATE_API_URL, {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'omit',
+          headers: { Accept: 'application/vnd.github+json' },
+          signal: AbortSignal.timeout(15000)
+        });
+        const dataG = await rg.json().catch(() => ({}));
+        if (rg.ok) {
+          const cand = parseGithubReleaseCandidate(dataG);
+          if (cand) { candidates.push(cand); lastCheckErr = null; }
+        } else {
+          log('warn', `GitHub 更新检查失败（HTTP ${rg.status}），已静默跳过`);
+          if (!candidates.length && !lastCheckErr) lastCheckErr = Error(`检查 GitHub 更新源失败 (HTTP ${rg.status})`);
+        }
+      } catch (e) {
+        log('warn', 'GitHub 更新检查失败（离线或限流），已静默跳过：' + (e?.message || e));
+        if (!candidates.length && !lastCheckErr) lastCheckErr = e;
+      }
+
+      // 原作者公开更新源：默认关闭，不外联；用户在设置手动开启才查。
+      if (cfg.checkUpstreamUpdate === true && feedUrl && !(sameOriginAsPrivate && candidates.length > 0)) {
         try {
           const r2 = await fetch(feedUrl, {
             method: 'GET',
@@ -1023,7 +1118,8 @@
                 : fallbackDl;
               candidates.push({
                 ...data2.latest,
-                source: 'public',
+                source: 'upstream',
+                sourceLabel: '原作者上游',
                 downloadUrl: safePubDl,
                 authHeader: ''
               });
@@ -1097,6 +1193,12 @@
       const pubB64 = String(cfg.updatePublicKey || '').trim();
       if (!pubB64) return { verified: false, note: '未启用签名校验（未配置发布公钥）' };
       const sigB64 = String(latest?.signature || '').trim();
+      // GitHub 通道以 GitHub 服务端计算的资产 digest（SHA-256）校验为准、签名可选：
+      // Release 资产本身无 Ed25519 签名，严格要求签名会让配了公钥的用户永远升不了
+      // GitHub 版；带签名时仍走下方严格验签。私人网关/上游通道维持严格。
+      if (!sigB64 && latest?.source === 'github') {
+        return { verified: false, note: 'GitHub 通道：以 GitHub 资产 digest（SHA-256）校验为准，签名可选（本包未带签名）' };
+      }
       if (!sigB64) throw Error('已配置发布公钥，但更新源未提供 Ed25519 签名，已拒绝安装');
       const shaHex = String(latest?.sha256 || '').trim().toLowerCase();
       if (!/^[0-9a-f]{64}$/.test(shaHex)) throw Error('更新包缺少有效 SHA-256，无法验签，已拒绝安装');
@@ -1142,7 +1244,7 @@
           notify();
           return { ok: false, skipped: true, reason: 'pending_confirm' };
         }
-        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.6';
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.7';
         const chk = runtimeState.softwareUpdate?.latest
           ? runtimeState.softwareUpdate
           : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
@@ -1320,7 +1422,7 @@
       await loaded;
       if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
       const ver = String(version || '').trim();
-      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.6）');
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.7）');
       const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
       if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
       // 安全修复（I19）：base64 解码前先按长度估算拦截超大包（上限 64 MiB）。
@@ -1366,7 +1468,7 @@
         }
         throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
       }
-      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.6';
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.7';
       runtimeState.softwareUpdate = {
         checkedAt: Date.now(),
         currentVersion: curVer,
@@ -1517,7 +1619,7 @@
           if (!base) break;
           const { bridgeSecret } = await getSecrets();
           await refreshKeyMask();
-          const version = api.runtime?.getManifest?.()?.version || '1.6.9.6';
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.7';
 
           // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
           if (!runtimeState.connected) {
@@ -2255,5 +2357,5 @@
     };
   }
 
-  root.BAMMcpBridge = root.BAMMuseBridge = { createMuseBridge, normalizeWorkerBase, DEFAULT_GATEWAY_URL, DEFAULT_UPDATE_FEED_URL, generateDeviceApiKey, maskApiKey };
+  root.BAMMcpBridge = root.BAMMuseBridge = { createMuseBridge, normalizeWorkerBase, DEFAULT_GATEWAY_URL, DEFAULT_UPDATE_FEED_URL, GITHUB_UPDATE_API_URL, UPSTREAM_UPDATE_FEED_URL, compareVersionStrings, parseGithubReleaseCandidate, githubAssetSha256, generateDeviceApiKey, maskApiKey };
 })(typeof globalThis === 'object' ? globalThis : this);
