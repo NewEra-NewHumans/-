@@ -253,6 +253,7 @@ async function taskDispatch(msg) {
   }
   if (String(msg.id || '').startsWith('vids_')) {
     if (msg.op === 'retry') return vidsTasks.retryTask(msg.id, !!msg.force);
+    if (msg.op === 'edit') return vidsTasks.editTask(msg.id, msg.patch || {});
     if (msg.op === 'cancel') return vidsTasks.cancelTask(msg.id);
     if (msg.op === 'pause') return vidsTasks.pauseTask(msg.id);
     if (msg.op === 'unpause') return vidsTasks.unpauseTask(msg.id);

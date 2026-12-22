@@ -809,7 +809,7 @@
       const file = inp.files?.[0];
       if (!file) return;
       const metaVals = await form('上传发布云端更新包', [
-        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.7', placeholder: '1.6.9.7' },
+        { label: '本次发布的版本号', type: 'text', value: mf.version || '1.6.9.8', placeholder: '1.6.9.8' },
         { label: '更新说明（可选）', type: 'text', value: '', placeholder: '简要说明更新内容' }
       ], '校验并上传', {
         text: `已选文件：${file.name}`,

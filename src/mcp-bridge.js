@@ -4,7 +4,7 @@
 
   const KV_MUSE_CFG = 'museBridgeConfig';
   const DEFAULT_GATEWAY_URL = '';
-  // 更新源（v1.6.9.7）：默认改查用户自己的 GitHub 仓库 Release（仓库名是单个连字符）。
+  // 更新源（v1.6.9.8）：默认改查用户自己的 GitHub 仓库 Release（仓库名是单个连字符）。
   // 原作者公开更新源保留代码但默认关闭（cfg.checkUpstreamUpdate），不再启动外联、
   // 不再挂原作者版本绿标；私人网关更新通道不变。
   const GITHUB_UPDATE_API_URL = 'https://api.github.com/repos/NewEra-NewHumans/-/releases/latest';
@@ -162,7 +162,7 @@
       // 安全修复（L4）：自动热装默认关。存量用户已显式开启（cfg 里存了 true）的保留，
       // 从未设置过的走此默认值 false；手动检查更新不受影响。
       autoUpdate: false,
-      // 更新源（v1.6.9.7）：原作者公开更新源默认关，只查 GitHub + 私人网关。
+      // 更新源（v1.6.9.8）：原作者公开更新源默认关，只查 GitHub + 私人网关。
       checkUpstreamUpdate: false,
       updateFeedUrl: DEFAULT_UPDATE_FEED_URL,
       // 安全修复（L4）：发布方 Ed25519 公钥（base64，raw 32 字节或 SPKI），用户自行填入，
@@ -971,7 +971,7 @@
           Authorization: `Bearer ${bridgeSecret}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.7' }),
+        body: JSON.stringify({ version: api.runtime?.getManifest?.()?.version || '1.6.9.8' }),
         signal: AbortSignal.timeout(12000)
       });
       let r;
@@ -1029,7 +1029,7 @@
     async function checkSoftwareUpdate({ quiet = false, autoApply = false } = {}) {
       await loaded;
       await ensureHostBootstrap({ refreshSha: true });
-      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.7';
+      const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.8';
       const candidates = [];
       let lastCheckErr = null;
       const base = (cfg.enabled && isConfigured()) ? safeWorkerBase(cfg.workerUrl) : '';
@@ -1244,7 +1244,7 @@
           notify();
           return { ok: false, skipped: true, reason: 'pending_confirm' };
         }
-        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.7';
+        const currentVersion = api.runtime?.getManifest?.()?.version || '1.6.9.8';
         const chk = runtimeState.softwareUpdate?.latest
           ? runtimeState.softwareUpdate
           : await checkSoftwareUpdate({ quiet: waitUntilIdle, autoApply: false });
@@ -1422,7 +1422,7 @@
       await loaded;
       if (!cfg.enabled || !isConfigured()) throw Error('请先部署或连接 Cloudflare 云网关');
       const ver = String(version || '').trim();
-      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.7）');
+      if (!ver) throw Error('请填写更新版本号（例如 1.6.9.8）');
       const b64 = String(dataBase64 || '').replace(/^data:[^;]+;base64,/, '');
       if (!b64) throw Error('请选择要上传的更新包文件（.xpi 或 .exe）');
       // 安全修复（I19）：base64 解码前先按长度估算拦截超大包（上限 64 MiB）。
@@ -1468,7 +1468,7 @@
         }
         throw Error(data.error || `发布更新失败 (HTTP ${r.status})`);
       }
-      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.7';
+      const curVer = api.runtime?.getManifest?.()?.version || '1.6.9.8';
       runtimeState.softwareUpdate = {
         checkedAt: Date.now(),
         currentVersion: curVer,
@@ -1619,7 +1619,7 @@
           if (!base) break;
           const { bridgeSecret } = await getSecrets();
           await refreshKeyMask();
-          const version = api.runtime?.getManifest?.()?.version || '1.6.9.7';
+          const version = api.runtime?.getManifest?.()?.version || '1.6.9.8';
 
           // Quick /bridge/ping before blocking on 24s /bridge/poll so UI status turns green immediately
           if (!runtimeState.connected) {

@@ -30,6 +30,70 @@
     return t.status === 'failed' ? t.error : t.status === 'done' ? (t.file || '').split(/[\\/]/).slice(-2).join('/') : (t.lastLog || t.stage || '').replace(/^\d\d:\d\d:\d\d /, '');
   };
   const byId = id => Tk.data.tasks.find(x => x.id === id);
+  // Google Vids 任务编辑：排队/暂停/失败可改文案、秒数、比例、分辨率、生成方式；
+  // 保存后留在原状态，或「保存并重新排队」直接再跑（点过生成的先确认扣额度）。
+  function vidsEditDialog(t) {
+    const mask = el('div', 'ask-mask'), box = el('div', 'ask-box');
+    box.style.maxWidth = '560px'; box.style.width = '92vw'; box.style.textAlign = 'left';
+    const close = () => mask.remove();
+    const hasImg = (t.imageIds || []).length > 0 || !!t.imageId;
+    const modeSel = el('select');
+    for (const [v, label] of [['auto', '自动'], ['create', '文生视频'], ['animate', '图生视频']]) {
+      modeSel.append(Object.assign(el('option', '', label), { value: v }));
+    }
+    modeSel.value = t.mode || 'auto';
+    const durSel = el('select'), aspSel = el('select'), resSel = el('select');
+    const fillDur = () => {
+      const eff = modeSel.value === 'animate' || (modeSel.value === 'auto' && hasImg) ? 'animate' : 'create';
+      const max = eff === 'animate' ? 10 : 15;
+      const cur = durSel.value || t.duration || '8秒';
+      durSel.replaceChildren();
+      for (let i = 3; i <= max; i++) durSel.append(Object.assign(el('option', '', `${i}秒`), { value: `${i}秒` }));
+      durSel.value = [...durSel.options].some(o => o.value === cur) ? cur : `${max}秒`;
+      durSel.title = eff === 'animate' ? '时长（图生 3～10 秒）' : '时长（文生 3～15 秒）';
+    };
+    modeSel.onchange = fillDur;
+    for (const v of ['9:16', '16:9']) aspSel.append(Object.assign(el('option', '', v === '9:16' ? '9:16 竖屏' : '16:9 横屏'), { value: v }));
+    aspSel.value = t.aspect || '9:16';
+    for (const v of ['720p', '1080p']) resSel.append(Object.assign(el('option', '', v), { value: v }));
+    resSel.value = t.resolution || '720p';
+    fillDur();
+    const ta = el('textarea'); ta.rows = 5; ta.style.width = '100%'; ta.value = t.prompt || '';
+    ta.placeholder = '提示词（文生写画面+动作+对白；图生写动作描述）';
+    const field = (label, ctrl) => {
+      const lab = el('label', 'field'); lab.style.display = 'flex'; lab.style.gap = '8px';
+      lab.style.alignItems = 'center'; lab.style.margin = '8px 0';
+      lab.append(el('span', '', label), ctrl); return lab;
+    };
+    const row1 = el('div'); row1.style.display = 'flex'; row1.style.gap = '14px'; row1.style.flexWrap = 'wrap';
+    row1.append(field('生成方式', modeSel), field('时长', durSel), field('尺寸', aspSel), field('分辨率', resSel));
+    const hint = el('p', 'small muted', hasImg
+      ? '这条带图片：自动/图生最长 10 秒；要跑 15 秒请把生成方式改文生视频（图片作参考图）。'
+      : '文生视频最长 15 秒，图生视频最长 10 秒。');
+    const save = async requeue => {
+      const patch = { prompt: ta.value, mode: modeSel.value, duration: durSel.value, aspect: aspSel.value, resolution: resSel.value, requeue };
+      if (requeue && (t.clicked || t.uncertain)) {
+        if (!(await Tk.ask('这条之前已经点过生成（可能已扣额度），保存并重新排队会再次生成一次，确定？', '重新排队', false))) return;
+        patch.force = true;
+      }
+      try {
+        await call('edit', { id: t.id, patch });
+        toast(requeue ? '已保存并重新排队' : '已保存');
+        close(); Tk.refresh();
+      } catch (e) { toast(e.message || String(e), true); }
+    };
+    const foot = el('div', 'ask-row');
+    foot.append(
+      Tk.btn(X.cancel, close),
+      Tk.btn('保存', () => save(false)),
+      Tk.btn('保存并重新排队', () => save(true), 'primary')
+    );
+    box.append(el('h3', '', `编辑任务「${t.productName || ''} 片段${t.segIndex || 1}」`), row1, ta, hint, foot);
+    mask.append(box);
+    mask.addEventListener('click', e => { if (e.target === mask) close(); });
+    document.body.append(mask);
+    ta.focus();
+  }
   // Colab：各阶段用时（上传 / 排队 / 生成 / 下载，不在任务行显示部署中时长）
   const COLAB_STEPS = [['upload', '上传'], ['queue', '排队'], ['gen', '生成'], ['download', '下载']];
   const colabSteps = t => {
@@ -193,7 +257,7 @@
       /^生成失败/.test(t.error || '') ? 1 : 0, t.driveStatus || '', t.driveFileId || '',
       t.driveViewUrl || '', t.cloudVideoUrl || '', !!t.cloudOnly, driveReady ? 1 : 0,
       t.productId || '', t.segNo || 0, t.imageNo || 0, t.copy || 0, t.version || 0,
-      nameOf(t), t.imageId || '', !!t.prompt, t.account || ''
+      nameOf(t), t.imageId || '', !!t.prompt, t.account || '', t.duration || '', t.aspect || '', t.resolution || '', t.mode || '', t.prompt || ''
     ].join('|');
     const sig = structSig + '||' + [t.stageAt, t.stageName, JSON.stringify(t.times || ''), t.stage, t.lastLog, t.accountName, t.error, t.startedAt, t.updatedAt, genMs(t), t.driveProgress, t.driveError].join('|');
     const hit = rowCache.get(t.id);
@@ -265,6 +329,7 @@
       addDriveOps();
       if (['done', 'failed'].includes(t.status)) act(X.regen, () => Tk.vidsRedo(byId(id) || t), 'link', '回到 Google Vids 新建任务，载入这条任务的图片和参数');
       if (t.account && !DONE(t)) act('网页', () => call('show', { id, account: t.account }), 'link', '打开该账号的 Google Vids 页面');
+      if (['queued', 'paused', 'failed'].includes(t.status)) act('编辑', () => vidsEditDialog(byId(id) || t), 'link', '改文案/秒数/比例/分辨率，保存后可重新排队');
       if (t.status === 'queued') act('暂停', async () => { await call('pause', { id }); toast('已暂停'); }, 'link', '暂停排队中的任务');
       if (t.status === 'paused') act('继续', async () => { await call('unpause', { id }); toast('已继续'); }, 'link', '恢复排队执行');
       if (['queued', 'running', 'downloading'].includes(t.status)) {

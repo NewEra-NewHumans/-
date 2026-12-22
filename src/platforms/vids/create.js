@@ -203,6 +203,10 @@
           out.push(g.imageName ? `${label}的图片还没拖进来（${g.imageName}）` : `${label}是图生视频但没有图片`);
         }
         if ((g.images || []).length > MAX_REFS) out.push(`${label}参考图超过 ${MAX_REFS} 张`);
+        const maxD = effMode(g) === 'animate' ? 10 : 15;
+        if (meta().parseSec(g.duration) > maxD) out.push(effMode(g) === 'animate'
+          ? `${label}是图生视频，最长 10 秒（当前选了 ${g.duration}），请改到 10 秒以内，或去掉图片改文生（最长 15 秒）`
+          : `${label}是文生视频，最长 15 秒（当前选了 ${g.duration}），请改到 15 秒以内`);
       });
     });
     S.redo.forEach((g, i) => {
@@ -337,7 +341,9 @@
     }
     const sset = el('div', 'sset');
     const maxDur = effMode(g) === 'animate' ? 10 : 15;
-    if (meta().parseSec(g.duration) > maxDur) g.duration = `${maxDur}秒`;
+    // 超限不静默改小：保留用户选的值并在右侧问题清单明说，改不改由用户定
+    const durOpts = Array.from({ length: maxDur - 2 }, (_, i) => `${i + 3}秒`);
+    if (!durOpts.includes(g.duration)) durOpts.push(g.duration);
     const mkSel = (value, options, labels, onchange, title) => {
       const s = el('select', 'sdur'); s.title = title;
       for (const o of options) s.append(Object.assign(el('option', '', labels?.[o] || o), { value: o }));
@@ -347,7 +353,7 @@
     };
     sset.append(
       mkSel(g.aspect, ['9:16', '16:9'], { '9:16': '9:16 竖屏', '16:9': '16:9 横屏' }, v => { g.aspect = v; }, '尺寸'),
-      mkSel(g.duration, Array.from({ length: maxDur - 2 }, (_, i) => `${i + 3}秒`), null, v => { g.duration = v; }, effMode(g) === 'animate' ? '时长（图生 3～10 秒）' : '时长（文生 3～15 秒）'),
+      mkSel(g.duration, durOpts, null, v => { g.duration = v; }, effMode(g) === 'animate' ? '时长（图生 3～10 秒）' : '时长（文生 3～15 秒）'),
       mkSel(g.resolution, ['720p', '1080p'], null, v => { g.resolution = v; }, '分辨率'),
       el('span', 'muted small', meta().modeLabel(effMode(g)))
     );

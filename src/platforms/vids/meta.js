@@ -78,12 +78,21 @@
       out.duration = `${Math.max(3, Math.min(max, parseSec(out.duration)))}秒`;
       return out;
     },
-    validateParams({ prompt, mode, imageCount } = {}) {
+    maxDuration(mode) { return mode === 'animate' ? 10 : 15; },
+    validateParams({ prompt, mode, imageCount, duration } = {}) {
       const n = Number(imageCount) || 0;
       if (!String(prompt ?? '').trim()) return { ok: false, error: '提示词必填（Vids 文生/图生都要写提示词）' };
       const m = resolveMode(mode, n);
       if (m === 'animate' && n < 1) return { ok: false, error: '图生视频必须有图（请加图片，或把生成方式改成文生视频/自动）' };
       if (n > MAX_REFS) return { ok: false, error: `参考图最多 ${MAX_REFS} 张（当前 ${n} 张），请删减` };
+      // 时长超限必须明说并拦下，绝不静默改小（用户选 15 秒图生时要知道为什么跑不了、改到几秒能跑）
+      if (duration != null && String(duration).trim() !== '') {
+        const sec = parseSec(duration), max = m === 'animate' ? 10 : 15;
+        if (sec > max) return { ok: false, error: m === 'animate'
+          ? `图生视频（Animate）最长 10 秒，你选的 ${sec} 秒跑不了；请把时长改到 10 秒以内，或去掉图片改文生视频（最长 15 秒）`
+          : `文生视频（Create）最长 15 秒，你选的 ${sec} 秒跑不了；请把时长改到 15 秒以内` };
+        if (sec < 3) return { ok: false, error: `时长最短 3 秒（当前 ${sec} 秒），请改到 3 秒以上` };
+      }
       return { ok: true, mode: m };
     },
     submitModes: [{ id: 'manual', label: 'modeManual' }, { id: 'table', label: 'modeTable' }],

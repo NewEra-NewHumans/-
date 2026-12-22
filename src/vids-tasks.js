@@ -427,7 +427,7 @@
           aspect: raw.aspect || opts.aspect, duration: raw.duration || opts.duration,
           resolution: raw.resolution || opts.resolution, imageCount: imageIds.length
         });
-        const v = m.validateParams({ prompt: raw.prompt, mode: norm.mode, imageCount: imageIds.length });
+        const v = m.validateParams({ prompt: raw.prompt, mode: norm.mode, imageCount: imageIds.length, duration: raw.duration });
         if (!v.ok) throw Error(`第 ${i + 1} 条：${v.error}`);
         const productIndex = raw.productIndex ?? i;
         const productName = raw.productName || `任务${productIndex + 1}`;
@@ -521,6 +521,48 @@
       await saveSettings();
       await saveTask(t);
       pump().catch(() => {});
+      return t;
+    }
+    // 编辑任务：排队/暂停/失败可改文案与参数（秒数/比例/分辨率/模式），正在运行与已完成不可改。
+    // patch.requeue=true 时保存后重新排队（失败任务点过生成的须 force 确认，防误扣额度）。
+    async function editTask(id, patch = {}) {
+      await load();
+      const t = find(id);
+      if (!t) throw Error('找不到该 Google Vids 任务');
+      if (ACTIVE.has(t.status)) throw Error('这条任务正在运行，不能编辑；等它跑完，或先取消再编辑');
+      if (t.status === 'done') throw Error('这条任务已完成，不能编辑；要改参数请点「重新生成」');
+      const m = meta();
+      const imageIds = t.imageIds || [];
+      const next = {
+        prompt: patch.prompt != null ? String(patch.prompt).trim() : t.prompt,
+        mode: patch.mode || t.mode,
+        duration: patch.duration || t.duration,
+        aspect: patch.aspect || t.aspect,
+        resolution: patch.resolution || t.resolution
+      };
+      if (next.prompt.length > MAX_PROMPT_CHARS) throw Error(`提示词超过 ${MAX_PROMPT_CHARS} 字符上限`);
+      const norm = m.normalize({ ...next, imageCount: imageIds.length });
+      const v = m.validateParams({ prompt: next.prompt, mode: norm.mode, imageCount: imageIds.length, duration: next.duration });
+      if (!v.ok) throw Error(v.error);
+      Object.assign(t, {
+        prompt: next.prompt, mode: norm.mode, duration: norm.duration,
+        durationSec: m.parseSec(norm.duration), aspect: norm.aspect, resolution: norm.resolution
+      });
+      if (patch.requeue) {
+        if ((t.clicked || t.uncertain) && !patch.force) {
+          throw Error('这条已经点过生成（额度已扣），重新排队会再次生成并扣额度；确认后请用强制重试');
+        }
+        Object.assign(t, {
+          status: 'queued', stage: '排队中', error: '', clicked: false, uncertain: false,
+          charged: false, attempts: 0, triedAccounts: [], account: '', accountName: '', detail: null
+        });
+        settings.running = true;
+        await saveSettings();
+      } else if (t.status === 'failed') {
+        t.stage = '失败（已编辑，可点重试）';
+      }
+      await saveTask(t);
+      if (patch.requeue) pump().catch(() => {});
       return t;
     }
     async function cancelTask(id) {
@@ -666,7 +708,7 @@
 
     return {
       load, disconnect, pump, getState, listTasks, createTasks, setRunning,
-      activeCount, busyAccountIds, retryTask, cancelTask, pauseTask, unpauseTask,
+      activeCount, busyAccountIds, retryTask, editTask, cancelTask, pauseTask, unpauseTask,
       removeTask, clearDone, clearAll, toggleAccount, setAccountLimit,
       resetAccountUsage, markAccountUnusable, openAccount, setVisibleTab, listAccounts
     };

@@ -4,7 +4,7 @@
  * Content-script 沙箱：交给页面代码的对象在页面 compartment 创建（window.wrappedJSObject）。 */
 (() => {
   'use strict';
-  const LIB_VERSION = 1;
+  const LIB_VERSION = 2;
   if (window.__bamVidsLib && (window.__bamVidsLib.version || 0) >= LIB_VERSION) return;
   const W = window.wrappedJSObject || window;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -290,10 +290,17 @@
   async function pickOption(patterns, what) {
     const el = await waitFor(() => findByText(patterns, { root: panelRoot() }) || findByText(patterns), 4000, 300);
     if (!el) return { ok: false, error: `设置面板里找不到「${what}」选项` };
-    const already = el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true'
-      || /\b(selected|checked|active)\b/i.test(el.className || '');
+    const isSel = e => e && (e.getAttribute('aria-checked') === 'true' || e.getAttribute('aria-selected') === 'true'
+      || e.getAttribute('aria-pressed') === 'true' || /\b(selected|checked|active)\b/i.test(e.className || ''));
+    const hasState = e => e && (e.hasAttribute('aria-checked') || e.hasAttribute('aria-selected') || e.hasAttribute('aria-pressed'));
+    const already = isSel(el);
     if (!already) await clickEl(el);
     await sleep(400);
+    // 点完回读选中态：有状态属性却没选中 = 没点上，报错不静默（胶囊复核在 setOmniSettings 再兜一层）
+    const again = findByText(patterns, { root: panelRoot() }) || findByText(patterns);
+    if (again && hasState(again) && !isSel(again)) {
+      return { ok: false, error: `「${what}」点了但页面没选中（选项可能不好使），已停止，避免用错参数生成` };
+    }
     return { ok: true, already };
   }
   function sliderEl() {
@@ -303,17 +310,19 @@
     const s = sliderEl();
     if (s) {
       const vt = clean(s.getAttribute('aria-valuetext') || '');
-      const m = vt.match(/(\d+)\s*(?:秒|s\b|sec)/i);
+      const m = vt.match(/(\d+)\s*(?:秒|seconds?|secs?|s\b)/i);
       if (m) return Number(m[1]);
+      // aria-valuenow 只在量程本身就是秒数时可信（max≤15）；量程是百分比/档位时读它会假报
+      const vmax = Number(s.getAttribute('aria-valuemax'));
       const now = Number(s.getAttribute('aria-valuenow'));
-      if (Number.isFinite(now) && now >= 3 && now <= 15) return now;
+      if (Number.isFinite(now) && Number.isFinite(vmax) && vmax > 0 && vmax <= 15 && now >= 1 && now <= 15) return now;
       if (s.type === 'range') {
         const v = Number(s.value), min = Number(s.min) || 0, max = Number(s.max) || 0;
         if (min >= 1 && max <= 20 && v >= min && v <= max) return v; // 滑杆本身就是秒数
       }
     }
-    const txt = clean(panelRoot().innerText || document.body?.innerText || '');
-    const m = txt.match(/(?:duration|时长|長さ)\D{0,12}(\d+)\s*(?:秒|s\b|sec)/i) || capsuleText().match(/(\d+)\s*(?:秒|s\b)/i);
+    const txt = clean(panelRoot().innerText || '');
+    const m = txt.match(/(?:duration|时长|長さ)\D{0,12}(\d+)\s*(?:秒|seconds?|secs?|s\b)/i) || capsuleText().match(/(\d+)\s*(?:秒|seconds?|s\b)/i);
     return m ? Number(m[1]) : null;
   }
   async function setDuration(sec) {
@@ -321,52 +330,58 @@
     const s = sliderEl();
     if (!s) {
       // 没有滑杆时可能是一排秒数按钮
-      const btn = findByText([new RegExp(`^${sec}\\s*(秒|s|sec)?$`, 'i')]);
-      if (btn) { await clickEl(btn); await sleep(400); if (readDurationSec() === sec) return { ok: true }; }
+      const btn = findByText([new RegExp(`^${sec}\\s*(秒|seconds?|secs?|s)?$`, 'i')]);
+      if (btn) { await clickEl(btn); await sleep(500); if (readDurationSec() === sec) return { ok: true }; }
       return { ok: false, error: `找不到时长滑杆，无法确认时长是 ${sec} 秒` };
     }
-    const setVal = v => {
-      if (s.type === 'range') {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        if (setter) setter.call(s, String(v)); else s.value = String(v);
-      } else {
-        s.setAttribute('aria-valuenow', String(v));
-      }
-      fire(s, 'input'); fire(s, 'change');
-    };
-    // 方式一：直接设值（滑杆值可能是秒数，也可能是档位序号，逐档试并读回）
-    const min = Number(s.min ?? s.getAttribute('aria-valuemin')) || 0;
-    const max = Number(s.max ?? s.getAttribute('aria-valuemax')) || 15;
-    const step = Math.max(1, Number(s.step) || 1);
-    const tries = [...new Set([sec, ...Array.from({ length: Math.floor((max - min) / step) + 1 }, (_, i) => min + i * step)])];
-    for (const v of tries.slice(0, 24)) {
-      if (v < min || v > max) continue;
-      setVal(v);
-      await sleep(300);
-      if (readDurationSec() === sec) return { ok: true };
-    }
-    // 方式二：聚焦后键盘方向键逐格调
+    // 方式一（首选）：聚焦后键盘方向键逐格调——这是页面自己认的真实交互，
+    // 直接写 value/aria-valuenow 只改 DOM 表面，页面内部状态不变，关面板就回默认 10 秒（真机已踩）。
     try {
       s.focus();
-      for (let i = 0; i < 20; i++) {
+      await sleep(200);
+      for (let i = 0; i < 24; i++) {
         const cur = readDurationSec();
         if (cur === sec) return { ok: true };
         const key = cur == null || cur < sec ? 'ArrowRight' : 'ArrowLeft';
-        s.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true }));
-        await sleep(250);
+        for (const type of ['keydown', 'keyup']) {
+          s.dispatchEvent(new KeyboardEvent(type, { key, code: key, bubbles: true, cancelable: true }));
+        }
+        await sleep(300);
       }
       if (readDurationSec() === sec) return { ok: true };
     } catch (_) {}
-    // 方式三：按比例点滑杆轨道
+    // 方式二：按比例点滑杆轨道（真实指针事件），点完读回，不对再微调一格
     try {
-      const r = s.getBoundingClientRect();
-      const ratio = max > min ? (sec - min) / (max - min) : 0.5;
-      const init = { bubbles: true, cancelable: true, clientX: r.left + r.width * Math.max(0, Math.min(1, ratio)), clientY: r.top + r.height / 2, view: window };
-      for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) s.dispatchEvent(new MouseEvent(t, init));
-      await sleep(400);
-      if (readDurationSec() === sec) return { ok: true };
+      const min = Number(s.min ?? s.getAttribute('aria-valuemin')) || 3;
+      const max = Number(s.max ?? s.getAttribute('aria-valuemax')) || 15;
+      if (max > min && max <= 20) {
+        const r = s.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (sec - min) / (max - min)));
+        const init = { bubbles: true, cancelable: true, clientX: r.left + r.width * ratio, clientY: r.top + r.height / 2, view: window };
+        for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) s.dispatchEvent(new MouseEvent(t, init));
+        await sleep(500);
+        if (readDurationSec() === sec) return { ok: true };
+        s.focus();
+        for (let i = 0; i < 6; i++) {
+          const cur = readDurationSec();
+          if (cur === sec) return { ok: true };
+          const key = cur == null || cur < sec ? 'ArrowRight' : 'ArrowLeft';
+          s.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+          await sleep(300);
+        }
+        if (readDurationSec() === sec) return { ok: true };
+      }
     } catch (_) {}
-    return { ok: false, error: `时长没调到 ${sec} 秒（页面显示 ${readDurationSec() ?? '未知'} 秒），已停止，避免用错时长生成` };
+    // 方式三（兜底）：直接设值+事件，但绝不写 aria-valuenow 自欺；设完必须读回一致才算数，
+    // 且 setOmniSettings 关面板后还会复核胶囊/重开读回，回默认就会报错停下。
+    if (s.type === 'range') {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(s, String(sec)); else s.value = String(sec);
+      fire(s, 'input'); fire(s, 'change');
+      await sleep(500);
+      if (readDurationSec() === sec) return { ok: true };
+    }
+    return { ok: false, error: `时长没调到 ${sec} 秒（页面显示 ${readDurationSec() ?? '未知'} 秒），已停止，避免用错时长生成浪费额度` };
   }
   async function setOmniSettings({ aspect, durationSec, resolution }) {
     const steps = [];
@@ -392,6 +407,29 @@
       const d = await setDuration(durationSec);
       if (!d.ok) return { ok: false, steps, error: d.error };
       steps.push(`时长设为 ${durationSec} 秒（已读回核对）`);
+      // 关面板后复核：设置若没被页面真正接受，关掉就会回默认（真机：选 6 秒出 10 秒）。
+      // 胶囊文案里有对应字段就必须对上；重开面板读回时长也必须对上，否则报错停下不生成。
+      escapeKey();
+      await sleep(600);
+      const cap2 = capsuleText();
+      if (cap2) {
+        const dm = cap2.match(/(\d+)\s*(?:秒|seconds?|s\b)/i);
+        if (dm && Number(dm[1]) !== durationSec) return { ok: false, steps, error: `时长设置没被页面接受：关面板后显示 ${dm[1]} 秒（目标 ${durationSec} 秒），已停止，避免用错时长生成浪费额度` };
+        if ((cap2.includes('16:9') || cap2.includes('9:16')) && !cap2.includes(aspect)) return { ok: false, steps, error: `比例设置没被页面接受：关面板后显示「${cap2.slice(0, 60)}」（目标 ${aspect}），已停止` };
+        const rm = cap2.toLowerCase().match(/(720p|1080p)/);
+        if (rm && rm[1] !== String(resolution).toLowerCase()) return { ok: false, steps, error: `分辨率设置没被页面接受：关面板后显示 ${rm[1]}（目标 ${resolution}），已停止` };
+        if (dm) steps.push('关面板复核通过：' + cap2.slice(0, 60));
+      }
+      const capEl = omniCapsule();
+      if (capEl && !sliderEl()) {
+        await clickEl(capEl);
+        await sleep(700);
+        if (sliderEl()) {
+          const back = readDurationSec();
+          if (back != null && back !== durationSec) return { ok: false, steps, error: `时长设置没被页面接受：重开面板显示 ${back} 秒（目标 ${durationSec} 秒），已停止，避免用错时长生成浪费额度` };
+          if (back === durationSec) steps.push(`重开面板复核时长 ${back} 秒`);
+        }
+      }
       return { ok: true, steps };
     } finally {
       escapeKey();
@@ -425,12 +463,24 @@
     }
     steps.push(...await dismissDialogs());
     // 选模式页签（Create / Animate）；已经在目标模式时页签可能没有或已选中
+    // 时长与模式上限先拦：图生最长 10 秒、文生最长 15 秒，超了明说改法，不进页面白跑
+    const wantSec = Number(o.durationSec) || 8;
+    const maxSec = mode === 'animate' ? 10 : 15;
+    if (wantSec > maxSec) return { ok: false, steps, error: mode === 'animate'
+      ? `图生视频（Animate）最长 10 秒，这条选了 ${wantSec} 秒跑不了；请在任务列表点「编辑」改到 10 秒以内，或去掉图片改文生（最长 15 秒）`
+      : `文生视频（Create）最长 15 秒，这条选了 ${wantSec} 秒跑不了；请在任务列表点「编辑」改到 15 秒以内` };
     const modeBtn = findByText(mode === 'animate' ? TEXT.modeAnimate : TEXT.modeCreate,
       { exclude: el => TEXT.createAiVideos.some(re => re.test(shortLabel(el))) });
     if (modeBtn && modeBtn.getAttribute('aria-selected') !== 'true') {
       await clickEl(modeBtn);
       steps.push(`模式：${mode === 'animate' ? '图生视频 Animate' : '文生视频 Create'}`);
       await sleep(700);
+      // 点完回读页签选中态（有状态属性时）：没切过去就报错，别在错模式里设参数
+      const again = findByText(mode === 'animate' ? TEXT.modeAnimate : TEXT.modeCreate,
+        { exclude: el => TEXT.createAiVideos.some(re => re.test(shortLabel(el))) });
+      if (again && again.hasAttribute('aria-selected') && again.getAttribute('aria-selected') !== 'true') {
+        return { ok: false, steps, error: `没切到${mode === 'animate' ? '图生视频 Animate' : '文生视频 Create'}模式（页签点了没选中），已停止` };
+      }
     }
     const box = await waitFor(promptBox, 30000, 500);
     if (!box) return { ok: false, error: '等了 30 秒还没看到 Vids 的提示词输入框（页面可能改版或账号没有 AI 功能）', steps };
