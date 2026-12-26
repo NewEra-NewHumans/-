@@ -97,8 +97,11 @@
       const hasEnabled = Object.values(accts).some(a => a.enabled)
         || (Tk.data.dolaAccounts || []).some(a => a.enabled)
         || (Tk.data.vidsAccounts || []).some(a => a.enabled)
+        || (Tk.data.chatgptAccounts || []).some(a => a.enabled)
+        || (Tk.data.dreaminaAccounts || []).some(a => a.enabled)
+        || (Tk.data.museAccounts || []).some(a => a.enabled)
         || ((Tk.data.colab && Tk.data.colab.accounts) || []).some(a => a.enabled !== false);
-      if (!settings.running && !tasks.some(t => (t.platform === 'runninghub' || t.platform === 'dola' || t.platform === 'vids' || t.platform === 'colab') && t.status === 'queued') && !hasEnabled) return toast(X.needAccount, true);
+      if (!settings.running && !tasks.some(t => (t.platform === 'runninghub' || t.platform === 'dola' || t.platform === 'vids' || t.platform === 'colab' || t.platform === 'chatgpt' || t.platform === 'dreamina' || t.platform === 'muse') && t.status === 'queued') && !hasEnabled) return toast(X.needAccount, true);
       await call('setRunning', { running: !settings.running }).catch(e => toast(e.message, true)); void Tk.refresh();
     };
     $('concurrency').onchange = async e => {

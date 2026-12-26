@@ -58,6 +58,19 @@ const vidsTasks=globalThis.BAMVidsTasks.createVidsTasks({
   log: (lvl, msg) => { try { flowTasks.dispatch({op:'log', lvl, msg, where:'vids-task'}); } catch (_) {} }
 });
 vidsTasks.load().catch(()=>{});
+// ChatGPT / Dreamina / Muse：独立账号池（独立容器/开关/账本），通用引擎见 gen-tasks-core.js
+const genTasks={};
+for(const gid of ['chatgpt','dreamina','muse']){
+  genTasks[gid]=globalThis.BAMGenTasks.createGenTasks(gid,{
+    api: browser,
+    db: globalThis.BAMFlowDB,
+    engine,
+    flowTasks,
+    log: (lvl, msg) => { try { flowTasks.dispatch({op:'log', lvl, msg, where:gid+'-task'}); } catch (_) {} }
+  });
+  genTasks[gid].load().catch(()=>{});
+}
+const genActiveTotal=()=>Object.values(genTasks).reduce((n,t)=>n+t.activeCount(),0);
 // Colab · H3多参考：一个运行时按队列逐条生成，队列空了立刻删除运行时
 const colabTasks=globalThis.BAMColabTasks.createColabTasks(browser,{
   gemini,
@@ -84,14 +97,17 @@ if (globalThis.BAMFlowLogin?.installGoogleInterstitialSkipper) {
 
 async function rawCombinedTasks() {
   const db = globalThis.BAMFlowDB;
-  const [flow, rh, dola, colab, vids] = await Promise.all([
+  const [flow, rh, dola, colab, vids, chatgpt, dreamina, muse] = await Promise.all([
     (db.allTasksView ? db.allTasksView() : db.allTasks()).catch(() => []),
     RH_ON ? (db.allRhTasksView ? db.allRhTasksView() : db.allRhTasks()).catch(() => []) : Promise.resolve([]),
     (dolaTasks.listTasks ? dolaTasks.listTasks() : db.allDolaTasks()).then(ts => (ts || []).map(mapDolaTaskForUi)).catch(() => []),
     db.allColabTasks().catch(() => []),
-    vidsTasks.listTasks().catch(() => [])
+    vidsTasks.listTasks().catch(() => []),
+    genTasks.chatgpt.listTasks().catch(() => []),
+    genTasks.dreamina.listTasks().catch(() => []),
+    genTasks.muse.listTasks().catch(() => [])
   ]);
-  return [...flow, ...rh, ...dola, ...colab, ...vids];
+  return [...flow, ...rh, ...dola, ...colab, ...vids, ...chatgpt, ...dreamina, ...muse];
 }
 
 let aiControlRef = null;
@@ -113,7 +129,7 @@ const museBridge = globalThis.BAMMuseBridge ? globalThis.BAMMuseBridge.createMus
   db: globalThis.BAMFlowDB,
   getRouteHandler: () => (aiControlRef ? aiControlRef.routeRequest : null),
   isDriveConfigured: () => !!(gdriveRef && typeof gdriveRef.isConfigured === 'function' && gdriveRef.isConfigured()),
-  hasActiveTasks: () => !!(flowTasks.activeCount() > 0 || (rhTasks && rhTasks.activeCount() > 0) || dolaTasks.activeCount() > 0 || vidsTasks.activeCount() > 0),
+  hasActiveTasks: () => !!(flowTasks.activeCount() > 0 || (rhTasks && rhTasks.activeCount() > 0) || dolaTasks.activeCount() > 0 || vidsTasks.activeCount() > 0 || genActiveTotal() > 0),
   isIdleForUpdate: async () => {
     const all = await rawCombinedTasks();
     if (all.some(t => ['queued', 'running', 'preparing', 'submitting', 'accepted', 'generating', 'downloading', 'resume'].includes(t.status))) {
@@ -226,6 +242,29 @@ async function vidsDispatch(msg) {
   throw Error('未知的 Google Vids 操作：' + op);
 }
 
+async function genDispatch(gid, msg) {
+  const t = genTasks[gid];
+  const op = msg.op;
+  if (op === 'state') return t.getState();
+  if (op === 'toggle' || op === 'enableAccount') return t.toggleAccount(msg.id, msg.enabled);
+  if (op === 'enableAccounts') {
+    for (const id of (msg.ids || [])) await t.toggleAccount(id, msg.enabled);
+    return { ok: true };
+  }
+  if (op === 'addAccount') return t.addAccount(msg);
+  if (op === 'containers') return t.listContainers();
+  if (op === 'removeAccount') return t.removeAccount(msg.id);
+  if (op === 'loginMethod') return t.setLoginMethod(msg.id, msg.loginMethod);
+  if (op === 'rename') return t.renameAccount(msg.id, msg.name);
+  if (op === 'budget') return t.setDailyBudget(msg.id, msg.budget);
+  if (op === 'reset') return t.resetAccountUsage(msg.id);
+  if (op === 'mark') return t.markAccountUnusable(msg.id, !!msg.value, msg.note, msg.opts);
+  if (op === 'open' || op === 'show') return t.openAccount(msg.id);
+  if (op === 'visible') return t.setVisibleTab(!!msg.value);
+  throw Error('未知的生成平台操作：' + op);
+}
+const genPlatOfTaskId = id => ['chatgpt', 'dreamina', 'muse'].find(g => String(id || '').startsWith(g + '_')) || null;
+
 let lastTaskMutationAt = Date.now();
 let lastIdleGlobalScanAt = 0;
 
@@ -234,6 +273,22 @@ async function taskDispatch(msg) {
   if (!RH_ON && String(msg.id || '').startsWith('rh-')) throw Error('RunningHub 已暂时下线');
   if (String(msg.id || '').startsWith('rh-')) return rhTasks.dispatch(msg);
   if (String(msg.id || '').startsWith('cb-')) return colabTasks.dispatch(msg);
+  const genPlat = genPlatOfTaskId(msg.id);
+  if (genPlat) {
+    const t = genTasks[genPlat];
+    if (msg.op === 'retry') return t.retryTask(msg.id, !!msg.force);
+    if (msg.op === 'edit') return t.editTask(msg.id, msg.patch || {});
+    if (msg.op === 'cancel') return t.cancelTask(msg.id);
+    if (msg.op === 'pause') return t.pauseTask(msg.id);
+    if (msg.op === 'unpause') return t.unpauseTask(msg.id);
+    if (msg.op === 'remove') return t.removeTask(msg.id);
+    if (msg.op === 'previewUrl') return '';
+    if (msg.op === 'show') {
+      const task = await globalThis.BAMFlowDB.kvGet(genPlat + 'TasksMap', msg.id).catch(() => null);
+      return t.openAccount(msg.account || task?.account || msg.id, task?.pageUrl || '');
+    }
+    throw Error('未知的生成平台任务操作：' + msg.op);
+  }
   if (String(msg.id || '').startsWith('dola_')) {
     if (msg.op === 'retry' || msg.op === 'redownload') return dolaTasks.retryTask(msg.id, !!msg.force);
     if (msg.op === 'cancel') return dolaTasks.cancelTask(msg.id);
@@ -334,6 +389,21 @@ async function taskDispatch(msg) {
     const created = await vidsTasks.createTasks(msg);
     return { added: created.length, batchId: created[0]?.batchId || null };
   }
+  if (msg.op === 'add' && genTasks[msg.platform]) {
+    const created = await genTasks[msg.platform].createTasks(msg);
+    return { added: created.length, batchId: created[0]?.batchId || null };
+  }
+  if ((msg.op === 'retryProduct' || msg.op === 'retryBatch') && genPlatOfTaskId(msg.productId || msg.batchId)) {
+    const gid = genPlatOfTaskId(msg.productId || msg.batchId);
+    const pid = String(msg.productId || msg.batchId);
+    const st = await genTasks[gid].getState();
+    const list = st.tasks.filter(t => (t.productId === pid || t.batchId === pid) && t.status === 'failed');
+    let retried = 0;
+    for (const t of list) {
+      try { await genTasks[gid].retryTask(t.id, !!msg.force); retried++; } catch (_) {}
+    }
+    return { retried };
+  }
   if ((msg.op === 'retryProduct' || msg.op === 'retryBatch') && String(msg.productId || msg.batchId || '').startsWith('vids_')) {
     const pid = String(msg.productId || msg.batchId);
     const st = await vidsTasks.getState();
@@ -358,12 +428,15 @@ async function taskDispatch(msg) {
     return { retried: list.length };
   }
   if (msg.op === 'state') {
-    const [flow, rh, dola, colab, vids, driveCfg] = await Promise.all([
+    const [flow, rh, dola, colab, vids, chatgpt, dreamina, muse, driveCfg] = await Promise.all([
       flowTasks.dispatch(msg),
       RH_ON ? rhTasks.dispatch({op:'state'}) : Promise.resolve({tasks:[], running:false}),
       dolaTasks.getState().catch(e => { console.warn('Dola 状态读取失败', e); return { tasks: [], running: false, accounts: [], stats: null }; }),
       colabTasks.dispatch({op:'state'}).catch(e => { console.warn('Colab 状态读取失败', e); return { tasks: [], running: false, accounts: [], settings: {}, session: null, error: '' }; }),
       vidsTasks.getState().catch(e => { console.warn('Google Vids 状态读取失败', e); return { tasks: [], running: false, accounts: [], stats: null }; }),
+      genTasks.chatgpt.getState().catch(e => { console.warn('ChatGPT 状态读取失败', e); return { tasks: [], running: false, accounts: [], stats: null }; }),
+      genTasks.dreamina.getState().catch(e => { console.warn('Dreamina 状态读取失败', e); return { tasks: [], running: false, accounts: [], stats: null }; }),
+      genTasks.muse.getState().catch(e => { console.warn('Muse 状态读取失败', e); return { tasks: [], running: false, accounts: [], stats: null }; }),
       gdrive ? gdrive.publicConfig().catch(() => null) : Promise.resolve(null)
     ]);
     const dolaUiTasks = dola.tasks.map(mapDolaTaskForUi);
@@ -373,7 +446,7 @@ async function taskDispatch(msg) {
       const { log, submissionHistory, baselineMediaIds, payload, assets, audioAsset, ...rest } = t;
       return rest;
     };
-    const mergedTasks = [...flow.tasks, ...rh.tasks, ...dolaUiTasks, ...colab.tasks, ...vids.tasks].map(slimUiTask);
+    const mergedTasks = [...flow.tasks, ...rh.tasks, ...dolaUiTasks, ...colab.tasks, ...vids.tasks, ...chatgpt.tasks, ...dreamina.tasks, ...muse.tasks].map(slimUiTask);
     return {
       ...flow,
       tasks: gdrive ? gdrive.decorateTasks(mergedTasks) : mergedTasks,
@@ -389,9 +462,18 @@ async function taskDispatch(msg) {
       vidsRunning: vids.running,
       vidsAccounts: vids.accounts,
       vidsStats: vids.stats,
+      chatgptRunning: chatgpt.running,
+      chatgptAccounts: chatgpt.accounts,
+      chatgptStats: chatgpt.stats,
+      dreaminaRunning: dreamina.running,
+      dreaminaAccounts: dreamina.accounts,
+      dreaminaStats: dreamina.stats,
+      museRunning: muse.running,
+      museAccounts: muse.accounts,
+      museStats: muse.stats,
       settings: {
         ...flow.settings,
-        running: flow.settings.running || (rh.running && rh.tasks.some(t => !['done', 'failed'].includes(t.status))) || (dola.running && dolaActive) || (colab.running && colab.tasks.some(t => !['done', 'failed'].includes(t.status))) || (vids.running && vids.tasks.some(t => !['done', 'failed'].includes(t.status)))
+        running: flow.settings.running || (rh.running && rh.tasks.some(t => !['done', 'failed'].includes(t.status))) || (dola.running && dolaActive) || (colab.running && colab.tasks.some(t => !['done', 'failed'].includes(t.status))) || (vids.running && vids.tasks.some(t => !['done', 'failed'].includes(t.status))) || [chatgpt, dreamina, muse].some(g => g.running && g.tasks.some(t => !['done', 'failed'].includes(t.status)))
       }
     };
   }
@@ -399,6 +481,7 @@ async function taskDispatch(msg) {
     if (RH_ON) await rhTasks.dispatch(msg);
     await dolaTasks.setRunning(!!msg.running);
     await vidsTasks.setRunning(!!msg.running);
+    for (const gid of Object.keys(genTasks)) await genTasks[gid].setRunning(!!msg.running);
     await colabTasks.dispatch({op:'setRunning',running:!!msg.running}).catch(()=>{});
     const r = await flowTasks.dispatch(msg);
     return r;
@@ -437,10 +520,16 @@ async function taskDispatch(msg) {
     const vidsDeleted = msg.op === 'clearDone'
       ? await vidsTasks.clearDone().catch(() => 0)
       : await vidsTasks.clearAll().catch(() => 0);
+    let genDeleted = 0;
+    for (const gid of Object.keys(genTasks)) {
+      genDeleted += msg.op === 'clearDone'
+        ? await genTasks[gid].clearDone().catch(() => 0)
+        : await genTasks[gid].clearAll().catch(() => 0);
+    }
     const flowRes = await flowTasks.dispatch(msg);
     return {
       ...(flowRes && typeof flowRes === 'object' ? flowRes : {}),
-      deleted: Number(flowRes?.deleted || 0) + Number(rhRes?.deleted || 0) + cbDeleted + dolaDeleted + Number(vidsDeleted || 0)
+      deleted: Number(flowRes?.deleted || 0) + Number(rhRes?.deleted || 0) + cbDeleted + dolaDeleted + Number(vidsDeleted || 0) + genDeleted
     };
   }
   return flowTasks.dispatch(msg);
@@ -549,6 +638,7 @@ const longTasks = globalThis.BAMLongTasks ? globalThis.BAMLongTasks.createLongTa
     const anyActive = (flowTasks.activeCount ? flowTasks.activeCount() > 0 : false)
       || (dolaTasks ? dolaTasks.activeCount() > 0 : false)
       || (vidsTasks ? vidsTasks.activeCount() > 0 : false)
+      || genActiveTotal() > 0
       || (RH_ON && rhTasks.activeCount ? rhTasks.activeCount() > 0 : false)
       || ((globalThis.BAMColabActiveAccounts ? globalThis.BAMColabActiveAccounts().length : 0) > 0);
     if (anyActive) {
@@ -607,6 +697,9 @@ browser.runtime.onMessage.addListener((msg,sender) => {
       if(msg.type==='bam.aiControl'){if(!aiControl)return {ok:false,error:'AI 控制模块未初始化'};return {ok:true,data:await aiControl.dispatch(msg)};}
       if(msg.type==='bam.dola')return {ok:true,data:await dolaDispatch(msg)};
       if(msg.type==='bam.vids')return {ok:true,data:await vidsDispatch(msg)};
+      if(msg.type==='bam.chatgpt')return {ok:true,data:await genDispatch('chatgpt',msg)};
+      if(msg.type==='bam.dreamina')return {ok:true,data:await genDispatch('dreamina',msg)};
+      if(msg.type==='bam.muse')return {ok:true,data:await genDispatch('muse',msg)};
       if(msg.type==='bam.dolaRest')return {ok:true,data:await dolaTasks.handleRest(msg.method,msg.path,msg.body,msg.query)};
       if(!RH_ON&&msg.type==='bam.rhTasks')return {ok:false,error:'RunningHub 任务提交已暂时下线'};
       if(!RH_ACCT_ON&&msg.type==='bam.rh')return {ok:false,error:'RunningHub 已暂时下线'};

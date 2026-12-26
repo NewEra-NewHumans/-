@@ -15,6 +15,8 @@
   const ltCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.longTasks', op, ...p }); if (!r?.ok) throw Error(r?.error || '长任务模块未响应'); return r.data; };
   const vidsCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.vids', op, ...p }); if (!r?.ok) throw Error(r?.error || 'Google Vids 后台未响应'); return r.data; };
   let vidsVisibleTab = false;
+  const genVisibleTab = { chatgpt: false, dreamina: false, muse: false };
+  const genCall = gid => async (op, p = {}) => { const r = await sendBg({ type: `bam.${gid}`, op, ...p }); if (!r?.ok) throw Error(r?.error || '后台未响应'); return r.data; };
   let autoLockMinutes = 30; // 安全（C5）：密码库闲置自动锁定分钟数，0=关闭
   let vaultAutoModeRisk = '';
   const vaultCall = async (op, p = {}) => { const r = await sendBg({ type: 'bam.vault', op, ...p }); if (!r?.ok) throw Error(r?.error || '密码库后台未响应'); return r.data; };
@@ -52,6 +54,20 @@
         note: '默认隐藏运行；准备阶段失败时会自动切可见重试一次。编辑器在隐藏标签里打不开时再打开这个',
         get: () => vidsVisibleTab,
         set: async v => { vidsVisibleTab = !!v; await vidsCall('visible', { value: !!v }); } }
+    ] },
+    { id: 'genplats', title: 'ChatGPT / Dreamina / Muse', items: [
+      { type: 'switch', label: 'ChatGPT 生成时显示工作标签',
+        note: '默认隐藏运行；准备失败自动切可见重试一次。ChatGPT 只生图，自动化有账号风险请低频使用',
+        get: () => genVisibleTab.chatgpt,
+        set: async v => { genVisibleTab.chatgpt = !!v; await genCall('chatgpt')('visible', { value: !!v }); } },
+      { type: 'switch', label: 'Dreamina 生成时显示工作标签',
+        note: '默认隐藏运行；免费下载带水印，积分按天发放，提交前报价比对超额拦截',
+        get: () => genVisibleTab.dreamina,
+        set: async v => { genVisibleTab.dreamina = !!v; await genCall('dreamina')('visible', { value: !!v }); } },
+      { type: 'switch', label: 'Muse 生成时显示工作标签',
+        note: '默认隐藏运行；参数写进提示词，成片实际比例/时长以文件为准（待真机确认）',
+        get: () => genVisibleTab.muse,
+        set: async v => { genVisibleTab.muse = !!v; await genCall('muse')('visible', { value: !!v }); } }
     ] },
     // Everything exclusive to H3 (Colab / RunningHub H3多参考 & H3数字人), together.
     { id: 'h3', title: 'H3 专属', items: [
@@ -654,13 +670,16 @@
         settingsRenderAgain = false;
         const curBody = document.getElementById('set-body');
         const openMore = new Set([...(curBody?.querySelectorAll('details.set-more[open]') || [])].map(d => d.dataset.sec));
-        const [s1, s3, s4, s6, s7, s8, s9] = await Promise.allSettled([soon(Tk.engine('snapshot')), soon(topFilter()), soon(aiCall('state')), soon(museCall('state')), soon(ltCall('state')), soon(vidsCall('state')), soon(vaultCall('state'))]);
+        const [s1, s3, s4, s6, s7, s8, s9, s10, s11, s12] = await Promise.allSettled([soon(Tk.engine('snapshot')), soon(topFilter()), soon(aiCall('state')), soon(museCall('state')), soon(ltCall('state')), soon(vidsCall('state')), soon(vaultCall('state')), soon(genCall('chatgpt')('state')), soon(genCall('dreamina')('state')), soon(genCall('muse')('state'))]);
         snap = s1.status === 'fulfilled' ? s1.value : null;
         topOn = s3.status === 'fulfilled' ? s3.value : true;
         if (s4.status === 'fulfilled' && s4.value) aiInfo = s4.value;
         if (s6.status === 'fulfilled' && s6.value) museCfg = s6.value;
         if (s7.status === 'fulfilled' && s7.value?.config) ltCfg = s7.value.config;
         if (s8.status === 'fulfilled' && s8.value?.settings) vidsVisibleTab = !!s8.value.settings.visibleTab;
+        if (s10.status === 'fulfilled' && s10.value?.settings) genVisibleTab.chatgpt = !!s10.value.settings.visibleTab;
+        if (s11.status === 'fulfilled' && s11.value?.settings) genVisibleTab.dreamina = !!s11.value.settings.visibleTab;
+        if (s12.status === 'fulfilled' && s12.value?.settings) genVisibleTab.muse = !!s12.value.settings.visibleTab;
         if (s9.status === 'fulfilled' && s9.value) { autoLockMinutes = Number(s9.value.autoLockMinutes) || 0; vaultAutoModeRisk = s9.value.autoModeRisk || ''; }
         await readSaveDir();
         if (curBody) curBody.replaceChildren(buildSettingsFragment(openMore));

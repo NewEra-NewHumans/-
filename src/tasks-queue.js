@@ -7,6 +7,8 @@
   const rowCache = new Map(); // task id -> { sig, el }
   const groupCardCache = new Map(); // group key -> { headSig, el, tbody }
   const DONE = t => t.status === 'done' || t.status === 'completed';
+  const GEN_PLATS = ['chatgpt', 'dreamina', 'muse'];
+  const isGen = t => GEN_PLATS.includes(t.platform);
   const FAILED = t => ['failed', 'needs_review', 'unknown'].includes(t.status);
   const RUNNING = t => ['running', 'resume', 'downloading', 'preparing', 'submitting', 'accepted', 'generating'].includes(t.status);
   const key = t => {
@@ -20,7 +22,7 @@
     return [t.productName, t.prompt, t.imageName, t.accountName, t.batchName, t.conversationId, (Tk.plat(t.platform) || {}).name].some(s => String(s || '').toLowerCase().includes(query));
   };
   const reasonOf = t => {
-    if (t.platform === 'vids') return t.status === 'failed' ? (t.error || '失败') : t.status === 'done' ? (t.file || '') : (t.stage || '');
+    if (t.platform === 'vids' || isGen(t)) return t.status === 'failed' ? (t.error || '失败') : t.status === 'done' ? (t.file || '') : (t.stage || '');
     if (t.platform === 'colab') return t.status === 'failed' ? t.error : t.status === 'queued' && t.stageName !== '部署' ? (t.stage || '') : '';
     if (t.platform === 'dola') {
       const conv = t.conversationId ? ` [会话:${String(t.conversationId).slice(-6)}]` : '';
@@ -89,6 +91,62 @@
       Tk.btn('保存并重新排队', () => save(true), 'primary')
     );
     box.append(el('h3', '', `编辑任务「${t.productName || ''} 片段${t.segIndex || 1}」`), row1, ta, hint, foot);
+    mask.append(box);
+    mask.addEventListener('click', e => { if (e.target === mask) close(); });
+    document.body.append(mask);
+    ta.focus();
+  }
+  // ChatGPT / Dreamina / Muse 任务编辑：排队/暂停/失败可改文案与参数（字段由 meta 驱动），
+  // 保存后留在原状态，或「保存并重新排队」（点过生成的先确认可能已消耗额度）。
+  function genEditDialog(t) {
+    const meta = window.BAMPlatforms?.[t.platform];
+    if (!meta) return toast('平台元数据未加载', true);
+    const mask = el('div', 'ask-mask'), box = el('div', 'ask-box');
+    box.style.maxWidth = '560px'; box.style.width = '92vw'; box.style.textAlign = 'left';
+    const close = () => mask.remove();
+    const sels = {};
+    const field = (label, ctrl) => {
+      const lab = el('label', 'field'); lab.style.display = 'flex'; lab.style.gap = '8px';
+      lab.style.alignItems = 'center'; lab.style.margin = '8px 0';
+      lab.append(el('span', '', label), ctrl); return lab;
+    };
+    const row1 = el('div'); row1.style.display = 'flex'; row1.style.gap = '14px'; row1.style.flexWrap = 'wrap';
+    for (const f of meta.fields) {
+      const sel = el('select');
+      const opts = [...(f.options || [])];
+      if (t[f.key] && !opts.includes(t[f.key])) opts.push(t[f.key]);
+      for (const o of opts) sel.append(Object.assign(el('option', '', f.labels?.[o] || o), { value: o }));
+      sel.value = t[f.key] || f.default || opts[0];
+      sels[f.key] = sel;
+      row1.append(field(f.label, sel));
+    }
+    const ta = el('textarea'); ta.rows = 5; ta.style.width = '100%'; ta.value = t.prompt || '';
+    ta.placeholder = '提示词';
+    const hint = el('p', 'small muted', t.platform === 'dreamina'
+      ? '生视频 4–30 秒、首帧参考图 1 张；生图参考图最多 6 张。超限保存时明示拦截，不静默改小。'
+      : t.platform === 'chatgpt'
+        ? 'ChatGPT 只生图，参考图最多 4 张（单图 ≤20MB），一次一张。'
+        : '参数写进提示词，成片实际比例/时长以文件为准；生视频 4–30 秒。');
+    const save = async requeue => {
+      const patch = { prompt: ta.value, requeue };
+      for (const f of meta.fields) patch[f.key] = sels[f.key].value;
+      if (requeue && (t.clicked || t.uncertain)) {
+        if (!(await Tk.ask('这条之前已经点过生成（可能已消耗额度），保存并重新排队会再次生成一次，确定？', '重新排队', false))) return;
+        patch.force = true;
+      }
+      try {
+        await call('edit', { id: t.id, patch });
+        toast(requeue ? '已保存并重新排队' : '已保存');
+        close(); Tk.refresh();
+      } catch (e) { toast(e.message || String(e), true); }
+    };
+    const foot = el('div', 'ask-row');
+    foot.append(
+      Tk.btn(X.cancel, close),
+      Tk.btn('保存', () => save(false)),
+      Tk.btn('保存并重新排队', () => save(true), 'primary')
+    );
+    box.append(el('h3', '', `编辑任务「${t.productName || ''} 片段${t.segIndex || 1}」（${meta.name}）`), row1, ta, hint, foot);
     mask.append(box);
     mask.addEventListener('click', e => { if (e.target === mask) close(); });
     document.body.append(mask);
@@ -322,14 +380,14 @@
         }, 'link', '将本地视频同步上传一份到 Google 网盘');
       }
     };
-    if (t.platform === 'vids') {
+    if (t.platform === 'vids' || isGen(t)) {
       if (t.file) lookAhead(t);
       if (t.file) act(X.preview, () => Tk.preview(t));
       if (DONE(t) && t.file) act('位置', () => reveal(t), 'link', revealTip);
       addDriveOps();
-      if (['done', 'failed'].includes(t.status)) act(X.regen, () => Tk.vidsRedo(byId(id) || t), 'link', '回到 Google Vids 新建任务，载入这条任务的图片和参数');
-      if (t.account && !DONE(t)) act('网页', () => call('show', { id, account: t.account }), 'link', '打开该账号的 Google Vids 页面');
-      if (['queued', 'paused', 'failed'].includes(t.status)) act('编辑', () => vidsEditDialog(byId(id) || t), 'link', '改文案/秒数/比例/分辨率，保存后可重新排队');
+      if (['done', 'failed'].includes(t.status)) act(X.regen, () => (isGen(t) ? Tk[`${t.platform}Redo`] : Tk.vidsRedo)(byId(id) || t), 'link', '回到新建任务，载入这条任务的图片和参数');
+      if (t.account && !DONE(t)) act('网页', () => call('show', { id, account: t.account }), 'link', '打开该账号的平台页面');
+      if (['queued', 'paused', 'failed'].includes(t.status)) act('编辑', () => (isGen(t) ? genEditDialog : vidsEditDialog)(byId(id) || t), 'link', '改文案与参数，保存后可重新排队');
       if (t.status === 'queued') act('暂停', async () => { await call('pause', { id }); toast('已暂停'); }, 'link', '暂停排队中的任务');
       if (t.status === 'paused') act('继续', async () => { await call('unpause', { id }); toast('已继续'); }, 'link', '恢复排队执行');
       if (['queued', 'running', 'downloading'].includes(t.status)) {
@@ -496,7 +554,7 @@
     h.append(el('span', 'gt', title), el('span', 'gm', meta), el('span', 'grow'), ...buttons.filter(Boolean));
     return h;
   }
-  const canAutoRetry = t => t.platform === 'vids' ? (!t.clicked && !t.uncertain) : (t.platform !== 'runninghub' || (!t.uncertain && (!t.attemptedAt || t.taskId)));
+  const canAutoRetry = t => (t.platform === 'vids' || isGen(t)) ? (!t.clicked && !t.uncertain) : (t.platform !== 'runninghub' || (!t.uncertain && (!t.attemptedAt || t.taskId)));
   async function retryTasks(list, groupProduct) {
     const failed = list.filter(FAILED);
     const eligible = failed.filter(canAutoRetry);
@@ -505,9 +563,9 @@
       if (rhUnsafe.length) toast('RunningHub 待核实任务请点击行内「核实重提」', true);
       return;
     }
-    const spent = eligible.filter(t => !['colab', 'dola', 'vids', 'runninghub'].includes(t.platform) && t.clicked).length;
+    const spent = eligible.filter(t => !['colab', 'dola', 'vids', 'runninghub', ...GEN_PLATS].includes(t.platform) && t.clicked).length;
     if (spent && !(await Tk.ask(X.confirmRetrySpent(spent)))) return;
-    if (groupProduct?.id && eligible.every(t => !['colab', 'runninghub', 'dola', 'vids'].includes(t.platform))) {
+    if (groupProduct?.id && eligible.every(t => !['colab', 'runninghub', 'dola', 'vids', ...GEN_PLATS].includes(t.platform))) {
       const r = await call('retryProduct', { productId: groupProduct.id });
       toast(X.retried(r.retried));
       return;
@@ -515,7 +573,7 @@
     let retried = 0;
     for (const t of eligible) {
       try {
-        const payload = (t.platform === 'dola' || t.platform === 'vids')
+        const payload = (t.platform === 'dola' || t.platform === 'vids' || isGen(t))
           ? { id: t.id, force: false }
           : (t.platform === 'colab' || t.platform === 'runninghub')
             ? { id: t.id }
@@ -533,7 +591,7 @@
       await call('remove', { id: t.id, force: true });
       return 'removed';
     }
-    if (t.platform === 'dola' || t.platform === 'colab' || t.platform === 'vids') {
+    if (t.platform === 'dola' || t.platform === 'colab' || t.platform === 'vids' || isGen(t)) {
       await call('cancel', { id: t.id }).catch(() => {});
       for (let i = 0; i < 10; i++) {
         try { await call('remove', { id: t.id }); return 'removed'; } catch (_) { await new Promise(r => setTimeout(r, 600)); }
@@ -597,7 +655,7 @@
     }
     const actEl = $('qbar-actions');
     if (actEl) {
-      const canQueuePause = t => t.platform !== 'dola' && t.platform !== 'vids';
+      const canQueuePause = t => t.platform !== 'dola' && t.platform !== 'vids' && !isGen(t);
       const isWorkMatch = t => key(t) === filter || (filter === 'running' && ['submitting', 'accepted', 'generating'].includes(t.status));
       const queuedList = filter === 'queued' ? all.filter(t => key(t) === 'queued') : [];
       const pausableQueued = queuedList.filter(canQueuePause);
@@ -608,7 +666,7 @@
       const doneList = filter === 'done' ? all.filter(DONE) : [];
       const hasLocalDone = doneList.some(t => !t.cloudOnly && (t.file || t.filePath || t.downloadId != null));
       const workList = (filter === 'running' || filter === 'downloading') ? all.filter(isWorkMatch) : [];
-      const workPausable = workList.filter(t => t.platform !== 'runninghub' && !['dola', 'vids', 'colab'].includes(t.platform) && !/^(暂停中|删除中)/.test(t.stage || ''));
+      const workPausable = workList.filter(t => t.platform !== 'runninghub' && !['dola', 'vids', 'colab', ...GEN_PLATS].includes(t.platform) && !/^(暂停中|删除中)/.test(t.stage || ''));
       const workRemovable = workList.filter(t => !/^删除中/.test(t.stage || ''));
       const nextActSig = [filter, all.length, queuedList.length, pausableQueued.length, pausedList.length, unpausablePaused.length, failList.length, retryableCount, doneList.length, hasLocalDone ? 1 : 0, workPausable.length, workRemovable.length].join('|');
       if (qbarActSig !== nextActSig) {

@@ -405,6 +405,12 @@ const FlowDB = {
   deleteVidsAccount: id => kvMapDelete(VIDS_ACCT_KV_KEY, [id]),
   deleteVidsAccounts: ids => kvMapDelete(VIDS_ACCT_KV_KEY, ids),
   clearVidsAccounts: () => kvMapClear(VIDS_ACCT_KV_KEY),
+  // ChatGPT / Dreamina / Muse 通用 kv map（<platform>TasksMap / <platform>AccountsMap）
+  kvPut: (key, list) => kvMapPut(key, list),
+  kvGet: (key, id) => kvMapGet(key, id),
+  kvAll: key => kvMapAll(key),
+  kvDelete: (key, ids) => kvMapDelete(key, ids),
+  kvClear: key => kvMapClear(key),
   // Colab 任务：内存直写缓存 + 单飞合并落盘，消除多容器并发下的全量反序列化风暴
   putColabTask: async t => {
     const { db, st, map } = await ensureKvMap(COLAB_KV_KEY);
@@ -656,7 +662,7 @@ const FlowDB = {
         const out = [];
         for (const k of keys) {
           const ks = String(k || '');
-          if (ks === 'colabTasksMap' || ks === 'dolaTasksMap' || ks === 'vidsTasksMap' || ks === 'bamLongTasks' || /draft/i.test(ks)) {
+          if (ks === 'colabTasksMap' || ks === 'dolaTasksMap' || ks === 'vidsTasksMap' || ks === 'chatgptTasksMap' || ks === 'dreaminaTasksMap' || ks === 'museTasksMap' || ks === 'bamLongTasks' || /draft/i.test(ks)) {
             out.push([ks, await req(s.get(k))]);
           }
         }
@@ -669,7 +675,7 @@ const FlowDB = {
     dolaList.forEach(t => scanObj(t, 0));
     vidsList.forEach(t => scanObj(t, 0));
     for (const [ks, v] of kvAll) {
-      if ((ks === 'colabTasksMap' || ks === 'dolaTasksMap' || ks === 'vidsTasksMap') && v && typeof v === 'object') {
+      if ((ks === 'colabTasksMap' || ks === 'dolaTasksMap' || ks === 'vidsTasksMap' || ks === 'chatgptTasksMap' || ks === 'dreaminaTasksMap' || ks === 'museTasksMap') && v && typeof v === 'object') {
         Object.values(v).forEach(t => scanObj(t, 0));
       } else {
         scanObj(v, 0);

@@ -1121,13 +1121,16 @@ function createFlowTasks(api, runner, deps = {}) {
       add(x.imageId); add(x.endImageId); add(x.image3Id); add(x.image4Id);
       if (Array.isArray(x.imageIds)) x.imageIds.forEach(add);
     }
-    const [draft, longTasks, rhAll, colabAll, dolaAll, vidsAll] = await Promise.all([
+    const [draft, longTasks, rhAll, colabAll, dolaAll, vidsAll, chatgptAll, dreaminaAll, museAll] = await Promise.all([
       DB.get ? DB.get('draft').catch(() => null) : null,
       DB.get ? DB.get('bamLongTasks').catch(() => null) : null,
       DB.allRhTasks ? DB.allRhTasks().catch(() => []) : [],
       DB.allColabTasks ? DB.allColabTasks().catch(() => []) : [],
       DB.allDolaTasks ? DB.allDolaTasks().catch(() => []) : [],
-      DB.allVidsTasks ? DB.allVidsTasks().catch(() => []) : []
+      DB.allVidsTasks ? DB.allVidsTasks().catch(() => []) : [],
+      DB.kvAll ? DB.kvAll('chatgptTasksMap').catch(() => []) : [],
+      DB.kvAll ? DB.kvAll('dreaminaTasksMap').catch(() => []) : [],
+      DB.kvAll ? DB.kvAll('museTasksMap').catch(() => []) : []
     ]);
     if (draft && typeof draft === 'object') {
       if (draft.lib && typeof draft.lib === 'object') Object.values(draft.lib).forEach(add);
@@ -1150,7 +1153,7 @@ function createFlowTasks(api, runner, deps = {}) {
         }
       }
     }
-    for (const list of [rhAll, colabAll, dolaAll, vidsAll]) {
+    for (const list of [rhAll, colabAll, dolaAll, vidsAll, chatgptAll, dreaminaAll, museAll]) {
       for (const ot of (list || [])) {
         if (!ot) continue;
         add(ot.imageId);
