@@ -914,7 +914,8 @@
         if (host && /\.workers\.dev$/i.test(host)) {
           const dohUrls = [
             `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
-            `https://dns.alidns.com/resolve?name=${encodeURIComponent(host)}&type=A`
+            `https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`,
+            `https://dns.quad9.net:5053/dns-query?name=${encodeURIComponent(host)}&type=A`
           ];
           for (const dUrl of dohUrls) {
             try {

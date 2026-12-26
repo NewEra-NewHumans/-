@@ -20,7 +20,7 @@ Google Vids 注意：生成在隐藏的工作标签里进行；如果某个账�
 
 ## 源码说明
 
-这是扩展本体源码（manifest.json 在根目录），基于 v1.6.9.2 安装包解出，v1.6.9.3 新增 Google Vids 平台，当前版本 v1.6.9.8（Vids 时长真实设置+关面板复核、时长超限明示、任务列表可编辑秒数/文案/比例）。仓库里不含二进制文件：`icons/*.png`、`src/themes/*.xpi` 与 `src/lib/ffmpeg-core/ffmpeg-core.wasm`（32 MB 转码组件）随 Release 的 xpi / 更新包一起分发，打包时从上一版 xpi 取回原样放入即可。
+这是扩展本体源码（manifest.json 在根目录），基于 v1.6.9.2 安装包解出，v1.6.9.3 新增 Google Vids 平台，当前版本 v1.6.9.9（网关网络诊断的 DNS 兜底查询由阿里 DNS 改为 Google/Quad9，不再连接中国大陆站点；含 v1.6.9.8 的 Vids 时长真实设置+关面板复核、时长超限明示、任务列表可编辑）。仓库里不含二进制文件：`icons/*.png`、`src/themes/*.xpi` 与 `src/lib/ffmpeg-core/ffmpeg-core.wasm`（32 MB 转码组件）随 Release 的 xpi / 更新包一起分发，打包时从上一版 xpi 取回原样放入即可。
 
 打包 xpi：把根目录全部文件（除 .git）打成 zip 并改后缀为 .xpi。Windows 更新包为自研 BAMPK001 封装（PE 头 + 条目载荷），把新版 xpi 换进 `ext/flow-ext.xpi` 条目即可重建。
 
