@@ -398,16 +398,13 @@
     render();
   }
 
-  // 左侧分组导航：只放已有真实入口的平台。
-  // 视频生成 / 图像生成来自注册表与各账号模块；语音与接口目前只有 Gemini Key 池
-  // （src/platforms/gemini/accounts.js）。ElevenLabs 在控制台里没有账号入口
-  // （只有后台 ai-control 的 elevenlabs_keys 字段、tts-data.js 是 Gemini TTS 音色表），不造假入口。
+  // 左侧分组导航：只放已有真实入口的平台。语音与接口 = Gemini + ElevenLabs Key 池。
   const ACCT_GROUPS = [
     ['视频生成', ['flow', 'vids', 'dreamina', 'muse', 'runninghub', 'colab', 'dola']],
     ['图像生成', ['chatgpt']],
-    ['语音与接口', ['gemini']]
+    ['语音与接口', ['gemini', 'elevenlabs']]
   ];
-  const ACCT_NAMES = { runninghub: 'RunningHub', colab: 'Colab', gemini: 'Gemini' };
+  const ACCT_NAMES = { runninghub: 'RunningHub', colab: 'Colab', gemini: 'Gemini', elevenlabs: 'ElevenLabs' };
   const acctName = id => {
     const icons = window.BAMPlatformIcons;
     const full = ACCT_NAMES[id] || window.BAMPlatforms?.get?.(id)?.name || id;
@@ -481,7 +478,7 @@
     if (renaming) return;
     const rhOn = globalThis.BAM_FEATURES?.runninghub !== false || globalThis.BAM_FEATURES?.runninghubAccounts === true;
     if (!rhOn && platId === 'runninghub') platId = 'flow';
-    if (!Tk.acctModules[platId] && !['runninghub', 'colab', 'gemini'].includes(platId)) platId = 'flow';
+    if (!Tk.acctModules[platId] && !['runninghub', 'colab', 'gemini', 'elevenlabs'].includes(platId)) platId = 'flow';
     const nextPlatSig = `${platId}|${rhOn ? 1 : 0}`;
     if (platNavSig !== nextPlatSig) {
       platNavSig = nextPlatSig;

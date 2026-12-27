@@ -29,6 +29,7 @@ if(RH_ACCT_ON)runningHub.connect();
 const gemini=BAMGemini.createGemini(browser);
 geminiRef=gemini;
 gemini.connect?.();
+const elevenlabs=BAMElevenLabs.createElevenLabs(browser);
 const backup=BAMBackup.createBackup(browser,{engine,flowTasks,runningHub,gemini});
 let dolaTasks=null;
 const rhTasks=globalThis.BAMRhTasks.createTasks(browser, {
@@ -707,6 +708,7 @@ browser.runtime.onMessage.addListener((msg,sender) => {
       if(msg.type==='bam.rh')return {ok:true,data:await runningHub.dispatch(msg)};
       if(msg.type==='bam.colab')return {ok:true,data:await colabTasks.dispatch(msg)};
       if(msg.type==='bam.gemini')return {ok:true,data:await gemini.dispatch(msg)};
+      if(msg.type==='bam.elevenlabs')return {ok:true,data:await elevenlabs.dispatch(msg)};
       if(msg.type==='bam.vault')return {ok:true,data:await BAMVault.dispatch(msg)};
       if(msg.type==='bam.backup')return {ok:true,data:await backup.dispatch(msg)};
       if(msg.type==='bam.flowDiagnose')return {ok:true,data:await flowDiagnose.run(msg.win,msg.deep===true)};

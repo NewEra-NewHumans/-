@@ -11,7 +11,7 @@
   const isColab = () => activePlat() === 'colab';
   const isDola = () => !isRh() && activePlat() === 'dola';
   const isVids = () => !isRh() && activePlat() === 'vids';
-  const GEN_PLATS = ['chatgpt', 'dreamina', 'muse'];
+  const GEN_PLATS = ['chatgpt', 'dreamina', 'muse', 'elevenlabs'];
   const isGen = () => !isRh() && GEN_PLATS.includes(activePlat());
 
   function showPlat() {
@@ -34,7 +34,7 @@
   }
 
   // 胶囊顺序与参考版面一致；注册表里没有的 RunningHub / Colab 在这里补上，Dola 排在 Colab 后。
-  const PILL_ORDER = ['flow', 'vids', 'chatgpt', 'dreamina', 'muse', 'runninghub', 'colab', 'dola'];
+  const PILL_ORDER = ['flow', 'vids', 'chatgpt', 'dreamina', 'muse', 'runninghub', 'colab', 'dola', 'elevenlabs'];
   function renderPlatforms() {
     const pl = $('platforms'); if (!pl) return;
     pl.replaceChildren();
@@ -43,6 +43,7 @@
     const entries = window.BAMPlatforms.list().map(p => ({ id: p.id, name: p.name, ready: p.ready }));
     if (RH_ON && !entries.some(p => p.id === 'runninghub')) entries.push({ id: 'runninghub', name: 'RunningHub', ready: true });
     if (!entries.some(p => p.id === 'colab')) entries.push({ id: 'colab', name: 'Colab', ready: true });
+    if (!entries.some(p => p.id === 'elevenlabs')) entries.push({ id: 'elevenlabs', name: 'ElevenLabs', ready: true });
     const rank = id => { const i = PILL_ORDER.indexOf(id); return i < 0 ? PILL_ORDER.length : i; };
     entries.sort((a, b) => (a.id === 'more') - (b.id === 'more') || rank(a.id) - rank(b.id));
     for (const p of entries) {
