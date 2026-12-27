@@ -4,7 +4,7 @@
  * 设置回读校验、对不上报错附按钮清单、绝不静默默认；提交只点一次。 */
 (() => {
   'use strict';
-  const LIB_VERSION = 1;
+  const LIB_VERSION = 2;
   if (window.__bamMuseLib && (window.__bamMuseLib.version || 0) >= LIB_VERSION) return;
   const W = window.wrappedJSObject || window;
 
@@ -222,7 +222,11 @@
     login: [/^log ?in$/i, /^sign ?in$/i, /^continue with (facebook|instagram|meta)$/i, /^登录$/],
     limit: /usage limit|rate limit|too many requests|weekly limit|try again (at|in|later)|已达.*上限|额度.*用完|稍后再试/i,
     refusal: /i can'?t (generate|create|help with) (that|this)|content policy|policy violation|无法生成|不能生成|违反.*政策/i,
-    generating: /generating|creating (your )?(video|image)|working on it|thinking|正在生成|生成中/i
+    generating: /generating|creating (your )?(video|image)|working on it|thinking|正在生成|生成中/i,
+    menu: [/^menu$/i, /^菜单$/, /^(open )?menu$/i, /^(profile|account|user menu|my account)$/i, /^(个人资料|账户|账号|我的)$/],
+    settings: [/^settings$/i, /^设置$/, /^preferences$/i, /^偏好设置$/],
+    general: [/^general$/i, /^通用$/],
+    usage: [/^usage$/i, /^用量$/, /^usage (and|&) (limits?|billing)$/i, /^用量与(限额|额度)$/]
   };
   const promptBox = () => qa('textarea, [contenteditable="true"], [role="textbox"]').filter(visible)
     .filter(el => !/search|搜索/i.test(`${el.getAttribute('aria-label') || ''} ${el.getAttribute('placeholder') || ''}`))
@@ -296,6 +300,61 @@
     if (mediaUrl) { steps.push('回复里没找到下载/保存按钮（待真机确认），改用媒体地址直下'); return { ok: true, steps, mediaUrl }; }
     return { ok: false, error: '找不到下载/保存按钮也没有媒体地址（下载按钮待真机确认）', steps };
   }
-  window.__bamMuseLib = { version: LIB_VERSION, probe, diagnose, prepare, clickGenerate, genStatus, download };
+  // ---- 额度读取：设置→通用→用量（无官方 API，只能读页面；解析口径与 meta.parseUsageText 一致）----
+  function parseUsageText(raw) {
+    const t = clean(raw);
+    if (!t) return null;
+    let used = null;
+    const usedPats = [
+      /(\d{1,3}(?:\.\d+)?)\s*%\s*(?:used|已使用|已用)/i,
+      /(?:used|已使用|已用)[^%\d]{0,12}(\d{1,3}(?:\.\d+)?)\s*%/i,
+      /(?:weekly (?:usage|limit)|本周用量|每周用量|用量)[^%\d]{0,20}(\d{1,3}(?:\.\d+)?)\s*%/i
+    ];
+    for (const re of usedPats) { const m = t.match(re); if (m) { used = Number(m[1]); break; } }
+    if (used == null) {
+      const m = t.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:remaining|left|剩余|可用)/i)
+        || t.match(/(?:remaining|剩余)[^%\d]{0,12}(\d{1,3}(?:\.\d+)?)\s*%/i);
+      if (m) used = 100 - Number(m[1]);
+    }
+    if (used == null || !Number.isFinite(used) || used < 0 || used > 100) return null;
+    used = Math.round(used * 10) / 10;
+    let resetText = '';
+    const rm = t.match(/(?:weekly limit resets(?: on)?|resets(?: on)?|重置(?:时间)?(?:于|在|:|：)?)\s*([^.;，。]{2,40})/i);
+    if (rm) resetText = rm[1].trim().replace(/\s+(?:additional|extra|额外).*$/i, '').slice(0, 40);
+    let extraTokens = '';
+    const em = t.match(/(?:additional tokens|extra tokens|额外\s*tokens?|附加\s*tokens?)[^\d]{0,30}([\d,]+(?:\.\d+)?\s*(?:[KMB]|亿|万)?)/i);
+    if (em) extraTokens = em[1].replace(/\s+/g, '');
+    return { usedPercent: used, resetText, extraTokens };
+  }
+  async function clickStep(patterns, what, steps, waitMs = 6000) {
+    const el = await waitFor(() => findByText(patterns), waitMs, 300);
+    if (!el) return false;
+    steps.push(`点「${shortLabel(el).slice(0, 24)}」`);
+    await clickEl(el);
+    await sleep(900);
+    return true;
+  }
+  async function readUsage() {
+    const steps = [];
+    if (isLoginPage()) return { ok: false, code: 'login', error: '这个账号还没登录 Muse（或掉登录了），请打开该账号网页手动登录后再检测额度', steps };
+    steps.push(...await dismissDialogs(TEXT.dismiss));
+    // 已在用量页就直接读；否则菜单→设置→通用→用量逐级点（多语言容错）
+    let quota = parseUsageText(bodyText());
+    if (!quota) {
+      if (!findByText(TEXT.settings)) await clickStep(TEXT.menu, '菜单', steps);
+      if (!await clickStep(TEXT.settings, '设置', steps)) {
+        return { ok: false, error: '找不到「设置」入口，读不到额度（页面可能改版，待真机确认）', steps };
+      }
+      await clickStep(TEXT.general, '通用', steps, 4000); // 有的版本用量直接在设置里，点不到不算失败
+      await clickStep(TEXT.usage, '用量', steps, 4000);
+      quota = await waitFor(() => parseUsageText(bodyText()), 12000, 500);
+    }
+    if (!quota) {
+      return { ok: false, error: '打开了设置但没读到用量百分比（页面可能改版或未登录，待真机确认），不编造数字', steps };
+    }
+    steps.push(`读到本周已用 ${quota.usedPercent}%${quota.resetText ? `，${quota.resetText} 重置` : ''}`);
+    return { ok: true, quota, steps };
+  }
+  window.__bamMuseLib = { version: LIB_VERSION, probe, diagnose, prepare, clickGenerate, genStatus, download, readUsage, parseUsageText };
 
 })();

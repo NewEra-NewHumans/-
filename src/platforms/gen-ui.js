@@ -323,7 +323,17 @@
       if (!accts.length) box.append(el('p', 'small warn', `现在没有可用账号（可以先提交；账号在「账号池 → ${meta().name}」新增、登录并勾选）。`));
       if (id === 'dreamina') box.append(el('p', 'small muted', '免费下载带水印；提交前读页面报价与今日预算比对，超额拦截。'));
       if (id === 'chatgpt') box.append(el('p', 'small warn', '网页自动化有账号风险，请低频使用；同账号两次生成间隔至少 45 秒。'));
-      if (id === 'muse') box.append(el('p', 'small muted', '参数写进提示词，成片实际比例/时长以文件为准（待真机确认）。'));
+      if (id === 'muse') {
+        box.append(el('p', 'small muted', '参数写进提示词，成片实际比例/时长以文件为准（待真机确认）。'));
+        const all = Tk.data.museAccounts || [];
+        if (all.length) {
+          for (const a of all.filter(x => x.enabled)) {
+            const warn = meta()?.quotaWarn?.(a.quota);
+            box.append(el('p', 'small ' + (warn ? 'warn' : 'muted'),
+              `${a.name}：${quotaText(a)}${warn ? '（接近本周上限）' : ''}`));
+          }
+        } else box.append(el('p', 'small muted', '额度未检测（账号池里点「检测额度」）'));
+      }
       if (probs.length) {
         const ul = el('ul', 'problems');
         for (const p of probs.slice(0, 8)) ul.append(el('li', 'small', p));
@@ -399,6 +409,14 @@
         const probs = problems();
         if (!allSegs().length) return toast(X.nothingToSubmit, true);
         if (probs.length) { renderSide(); return toast('请先补全：' + probs[0], true); }
+      }
+      // Muse 额度接近上限：明示警告但不硬拦（百分比口径不精确），用户确认可继续
+      if (id === 'muse') {
+        const hot = (Tk.data.museAccounts || []).filter(a => a.enabled && meta()?.quotaWarn?.(a.quota));
+        if (hot.length) {
+          const names = hot.map(a => `${a.name}（本周已用 ${a.quota.usedPercent}%）`).join('、');
+          if (!(await Tk.ask(`Muse 额度接近本周上限：${names}。继续提交可能生成失败或被限额，仍要提交吗？`, '继续提交'))) return;
+        }
       }
       submitting = true; renderSide();
       try {
@@ -868,11 +886,12 @@
       if (!a.enabled) return ['未勾选', ''];
       return ['可用', 'ok'];
     };
+    const quotaText = a => meta()?.quotaLabel ? meta().quotaLabel(a.quota, a.quotaAt) : '额度未检测';
     const ledgerText = a => id === 'dreamina'
       ? `今日已用 ${a.spentPoints || 0} 分 · ${a.usedUnits || 0} 条${a.balancePoints != null ? ` · 页面余额约 ${a.balancePoints} 分` : ''}`
       : id === 'chatgpt'
         ? `今日 ${a.usedUnits || 0} 张 · 累计 ${a.totalUnits || 0} 张`
-        : `本周 ${a.usedUnits || 0} 条 · 累计 ${a.totalUnits || 0} 条`;
+        : `本周 ${a.usedUnits || 0} 条 · ${quotaText(a)}`;
     function renderAccounts() {
       const SH = Tk.acctShared;
       if (SH.getPlatId() !== id) return;
@@ -950,7 +969,8 @@
         tdLogin.append(loginSel);
         tr.append(tdLogin);
         const ledgerTd = el('td', 'num', ledgerText(a));
-        if (a.limitNote) ledgerTd.title = `限额提示原文：${a.limitNote}${a.limitUntil ? `（恢复：${a.limitUntil}）` : ''}`;
+        if (id === 'muse' && a.quotaError) ledgerTd.title = `上次额度检测失败：${a.quotaError}`;
+        else if (a.limitNote) ledgerTd.title = `限额提示原文：${a.limitNote}${a.limitUntil ? `（恢复：${a.limitUntil}）` : ''}`;
         tr.append(ledgerTd);
         if (id === 'dreamina') {
           const tdBudget = el('td');
@@ -975,6 +995,18 @@
           try { await call('open', { id: a.id }); }
           catch (e) { toast(e.message, true); }
         }, 'link', `在该容器打开 ${meta().name}，检查/完成登录`));
+        if (id === 'muse') {
+          const qb = Tk.btn('检测额度', async () => {
+            qb.disabled = true; qb.textContent = '检测中…';
+            try {
+              const q = await call('quota', { id: a.id });
+              toast(`「${a.name}」${quotaText({ quota: q, quotaAt: Date.now() })}`);
+            } catch (e) { toast(e.message, true); }
+            await Tk.refresh();
+          }, 'link', '打开该账号 muse.ai「设置→通用→用量」读本周已用百分比（待真机确认）');
+          if (a.busy) { qb.disabled = true; qb.title = '工作中，等任务结束再检测'; }
+          td.append(qb);
+        }
         td.append(Tk.btn('重置用量', async () => {
           if (!(await Tk.ask(`把「${a.name}」本期已用清零并解除限额暂停？（只改本地账本，不影响平台真实额度）`, '重置', false))) return;
           try { await call('reset', { id: a.id }); toast(`「${a.name}」用量已清零`); }
@@ -1032,6 +1064,19 @@
         await Tk.refresh();
       };
       actWrap.append(adoptSel);
+      if (id === 'muse') {
+        const lab = el('label', 'small muted');
+        lab.title = 'Muse 任务完成/失败后自动打开用量页刷新一次额度（失败不影响任务结果）';
+        const cb = el('input'); cb.type = 'checkbox';
+        cb.checked = Tk.data.museSettings?.autoQuota !== false;
+        cb.onchange = async () => {
+          try { await call('autoQuota', { value: cb.checked }); toast(cb.checked ? '已开启任务后自动刷新额度' : '已关闭任务后自动刷新额度'); }
+          catch (e) { toast(e.message, true); }
+          await Tk.refresh();
+        };
+        lab.append(cb, document.createTextNode(' 任务后自动刷新额度'));
+        actWrap.append(lab);
+      }
     }
     Tk.acctModules = Tk.acctModules || {};
     Tk.acctModules[id] = {

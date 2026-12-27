@@ -107,7 +107,7 @@
     if (runner && runner.connect) runner.connect();
     let tasks = [];
     let ledger = {};
-    let settings = { running: true, visibleTab: false };
+    let settings = { running: true, visibleTab: false, autoQuota: true };
     let loaded = false, loadPromise = null, pumping = false, pollTimer = null;
     const runningIds = new Set();
     const cancelReq = new Set(), pauseReq = new Set(), removedIds = new Set();
@@ -128,6 +128,7 @@
         ledger[id] = {
           id, name: '', loginMethod: '未记录', period: '', usedUnits: 0, totalUnits: 0,
           spentPoints: 0, dailyBudget: 0, balancePoints: null, balanceAt: 0,
+          quota: null, quotaAt: 0, quotaError: '',
           enabled: true, state: 'healthy', note: '', error: '',
           limitNote: '', limitUntil: '', lastUsedAt: 0, createdAt: now
         };
@@ -202,6 +203,7 @@
           spentPoints: a.spentPoints, dailyBudget: a.dailyBudget,
           remainingBudget: remainingBudget(a),
           balancePoints: a.balancePoints, balanceAt: a.balanceAt,
+          quota: a.quota || null, quotaAt: a.quotaAt || 0, quotaError: a.quotaError || '',
           limitNote: a.limitNote || '', limitUntil: a.limitUntil || '',
           lastUsedAt: a.lastUsedAt || 0, note: a.note || '', error: a.error || '',
           ledger: a
@@ -340,6 +342,7 @@
         startedAt: Date.now(), error: '', attempts: (t.attempts || 0) + 1
       });
       await saveTask(t);
+      let taskClicked = false;
       log('info', `开始任务「${t.productName} 片段${t.segIndex}」账号 ${picked.name}（${meta().modeLabel(t.mode)} ${t.model} ${t.aspect}${t.duration ? ' ' + t.duration : ''}${t.resolution ? ' ' + t.resolution : ''}）`);
       try {
         if (!runner) throw Error(`${platName()} 执行器未初始化`);
@@ -356,7 +359,7 @@
               saveTask(t).catch(() => {});
             },
             onClicked: ({ uncertain, prep }) => {
-              t.clicked = true;
+              t.clicked = true; taskClicked = true;
               if (uncertain) t.uncertain = true;
               charge(t, acctId, prep).catch(() => {});
               saveTask(t).catch(() => {});
@@ -438,6 +441,14 @@
         sharedActive()[platformId] = Math.max(0, (sharedActive()[platformId] || 1) - 1);
         runningIds.delete(t.id);
         pump().catch(() => {});
+        // Muse：任务完成/失败（点过生成）后自动刷新一次额度，失败只记日志不影响任务结果
+        if (platformId === 'muse' && settings.autoQuota !== false && (taskClicked || t.status === 'done')) {
+          setTimeout(() => {
+            checkQuota(acctId)
+              .then(q => log('info', `额度已刷新：${meta()?.quotaLabel ? meta().quotaLabel(q, Date.now()) : ''}`))
+              .catch(e => log('warn', `任务后自动刷新额度失败（不影响任务结果）：${e.message || e}`));
+          }, 1500);
+        }
       }
     }
 
@@ -518,7 +529,7 @@
         tasks: tasks.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)),
         running: settings.running !== false,
         accounts: list.map(publicAccount),
-        settings: { visibleTab: !!settings.visibleTab },
+        settings: { visibleTab: !!settings.visibleTab, autoQuota: settings.autoQuota !== false },
         stats
       };
     }
@@ -771,6 +782,46 @@
       if (runner && runner.showTab) return runner.showTab(id, pageUrl);
       throw Error(`${platName()} 执行器未初始化`);
     }
+    // Muse 额度检测：容器打开用量页读百分比，存账本；失败明示附按钮清单，不编造
+    async function checkQuota(id) {
+      await load();
+      if (platformId !== 'muse') throw Error(`${platName()} 没有额度检测`);
+      if (!ledger[id]) throw Error('这个账号不在账号池里');
+      if (sharedBusy().has(id)) throw Error('这个账号正在跑任务，等任务结束再检测额度');
+      if (!runner || !runner.checkUsage) throw Error('Muse 执行器未初始化');
+      sharedBusy().add(id);
+      try {
+        const r = await runner.checkUsage(id, !!settings.visibleTab);
+        const a = ensureLedger(id);
+        if (!r?.ok || !r.quota) {
+          const btns = r?.detail?.buttons?.slice(0, 20) || [];
+          const msg = (r?.error || '额度检测失败') + (btns.length ? `（页面按钮：${btns.join('、')}）` : '');
+          a.quotaError = msg.slice(0, 500);
+          await saveLedger();
+          throw Error(msg);
+        }
+        a.quota = {
+          usedPercent: Math.min(100, Math.max(0, finiteNum(r.quota.usedPercent))),
+          resetText: String(r.quota.resetText || '').slice(0, 60),
+          extraTokens: String(r.quota.extraTokens || '').slice(0, 30)
+        };
+        a.quotaAt = Date.now();
+        a.quotaError = '';
+        if (a.state === 'signedOut') { a.state = 'healthy'; a.note = ''; a.error = ''; }
+        await saveLedger();
+        return a.quota;
+      } finally {
+        sharedBusy().delete(id);
+        pump().catch(() => {});
+      }
+    }
+    async function setAutoQuota(val) {
+      await load();
+      settings.autoQuota = !!val;
+      await saveSettings();
+      notify();
+      return settings;
+    }
     async function setVisibleTab(val) {
       await load();
       settings.visibleTab = !!val;
@@ -784,7 +835,7 @@
       activeCount, busyAccountIds, retryTask, editTask, cancelTask, pauseTask, unpauseTask,
       removeTask, clearDone, clearAll, toggleAccount, setDailyBudget, setLoginMethod,
       renameAccount, addAccount, listContainers, removeAccount, resetAccountUsage,
-      markAccountUnusable, openAccount, setVisibleTab, listAccounts, checkQuote
+      markAccountUnusable, openAccount, setVisibleTab, listAccounts, checkQuote, checkQuota, setAutoQuota
     };
   }
 

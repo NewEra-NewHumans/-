@@ -18,6 +18,10 @@
         return r.ok ? r : { ...r, detail: L.diagnose() };
       }
       case 'status': return { ok: true, ...L.genStatus() };
+      case 'usage': {
+        const r = await L.readUsage();
+        return r.ok ? r : { ...r, detail: L.diagnose() };
+      }
       case 'download': {
         const r = await L.download(o);
         return r.ok ? r : { ...r, detail: L.diagnose() };

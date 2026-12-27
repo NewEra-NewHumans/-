@@ -58,6 +58,23 @@ const mp = P.muse.promptFor({ prompt: '海边日落', mode: 'video', aspect: '9:
 ok(mp.includes('9:16') && mp.includes('8 秒') && mp.includes('海边日落'), 'Muse 参数写进提示词');
 ok(P.muse.weekKey(new Date(2026, 11, 27).getTime()).endsWith('周'), 'Muse 按周记账');
 
+// ---- Muse 额度解析/警告 ----
+{
+  const q1 = P.muse.parseUsageText('Usage Weekly limit 37% used Resets on Thu 9:00 AM Additional tokens 1,000,000');
+  eq(q1.usedPercent, 37, '英文已用百分比');
+  ok(/Thu/.test(q1.resetText), '重置文案');
+  eq(q1.extraTokens, '1,000,000', '额外 tokens');
+  eq(P.muse.parseUsageText('本周用量 已用 96% 重置时间：周四').usedPercent, 96, '中文已用百分比');
+  eq(P.muse.parseUsageText('63% remaining').usedPercent, 37, '剩余百分比换算已用');
+  eq(P.muse.parseUsageText('没有数字的页面'), null, '读不到返回 null 不编造');
+  eq(P.muse.parseUsageText('150% used'), null, '超范围百分比拒绝');
+  ok(P.muse.quotaWarn({ usedPercent: 95 }), '95% 警告');
+  ok(!P.muse.quotaWarn({ usedPercent: 94.9 }), '94.9% 不警告');
+  ok(!P.muse.quotaWarn(null), '未检测不警告');
+  ok(P.muse.quotaLabel(null).includes('未检测'), '未检测文案');
+  ok(P.muse.quotaLabel(q1, new Date(2026, 11, 27, 11, 19).getTime()).includes('本周已用 37%'), '额度标签');
+}
+
 // ---- 账本滚动/预算 ----
 {
   const a = { period: '2026-12-26', usedUnits: 9, spentPoints: 300, state: 'quota', note: 'x', limitNote: 'y' };
@@ -155,6 +172,28 @@ ok(!head.headOkFor('image', new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70,
   });
   eq(cg[0].output, 'image');
   chatgpt.disconnect();
+
+  // Muse 额度检测：假 runner 返回用量，存账本并出现在账号列表；失败附按钮清单
+  let usageResult = { ok: true, quota: { usedPercent: 96, resetText: 'Thu 9:00 AM', extraTokens: '500K' } };
+  const museRunner = { connect() {}, run: runner.run, showTab: async () => 1, checkUsage: async () => usageResult };
+  const muse = globalThis.BAMGenTasks.createGenTasks('muse', { api, db, runner: museRunner });
+  const mAcct = await muse.addAccount({ name: 'M1', loginMethod: 'Meta' });
+  await muse.toggleAccount(mAcct.id, false);
+  const q = await muse.checkQuota(mAcct.id);
+  eq(q.usedPercent, 96, '检测额度存账本');
+  const mList = await muse.listAccounts();
+  eq(mList[0].quota.usedPercent, 96, '账号列表带额度');
+  ok(mList[0].quotaAt > 0, '带检测时间');
+  ok(P.muse.quotaWarn(mList[0].quota), '96% 触发警告口径');
+  usageResult = { ok: false, error: '没读到用量百分比', detail: { buttons: ['Settings', 'General'] } };
+  await assert.rejects(() => muse.checkQuota(mAcct.id), /页面按钮：Settings、General/); n++;
+  const mList2 = await muse.listAccounts();
+  eq(mList2[0].quota.usedPercent, 96, '检测失败保留上次额度');
+  ok(/没读到/.test(mList2[0].quotaError), '失败原因存账本');
+  eq((await muse.getState()).settings.autoQuota, true, '自动刷新默认开');
+  await muse.setAutoQuota(false);
+  eq((await muse.getState()).settings.autoQuota, false, '自动刷新可关');
+  muse.disconnect();
 
   console.log(`gen-platforms: ${n} assertions passed`);
 })().catch(e => { console.error(e); process.exit(1); });

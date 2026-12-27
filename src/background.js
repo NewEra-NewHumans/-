@@ -262,6 +262,8 @@ async function genDispatch(gid, msg) {
   if (op === 'mark') return t.markAccountUnusable(msg.id, !!msg.value, msg.note, msg.opts);
   if (op === 'open' || op === 'show') return t.openAccount(msg.id);
   if (op === 'visible') return t.setVisibleTab(!!msg.value);
+  if (op === 'quota') return t.checkQuota(msg.id);
+  if (op === 'autoQuota') return t.setAutoQuota(!!msg.value);
   throw Error('未知的生成平台操作：' + op);
 }
 const genPlatOfTaskId = id => ['chatgpt', 'dreamina', 'muse'].find(g => String(id || '').startsWith(g + '_')) || null;
@@ -472,6 +474,7 @@ async function taskDispatch(msg) {
       museRunning: muse.running,
       museAccounts: muse.accounts,
       museStats: muse.stats,
+      museSettings: muse.settings || {},
       settings: {
         ...flow.settings,
         running: flow.settings.running || (rh.running && rh.tasks.some(t => !['done', 'failed'].includes(t.status))) || (dola.running && dolaActive) || (colab.running && colab.tasks.some(t => !['done', 'failed'].includes(t.status))) || (vids.running && vids.tasks.some(t => !['done', 'failed'].includes(t.status))) || [chatgpt, dreamina, muse].some(g => g.running && g.tasks.some(t => !['done', 'failed'].includes(t.status)))

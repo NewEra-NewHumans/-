@@ -33,7 +33,7 @@
       dlHostRe: /^https:\/\/([^/]+\.)?(muse\.ai|fbcdn\.net|cdninstagram\.com)\//, referrerRe: /^https:\/\/muse\.ai\//
     }
   };
-  const PHASE_LIMIT = { prepare: 300000, clickGenerate: 60000, status: 30000, download: 120000, probe: 30000, diagnose: 30000 };
+  const PHASE_LIMIT = { prepare: 300000, clickGenerate: 60000, status: 30000, download: 120000, probe: 30000, diagnose: 30000, usage: 120000 };
   const MAX_BLOB_BYTES = 300 * 1024 * 1024;
   const isMp4Head = b => !!b && b.length >= 12 && String.fromCharCode(b[4], b[5], b[6], b[7]) === 'ftyp';
   const isWebmHead = b => !!b && b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3;
@@ -445,7 +445,19 @@
       }
     }
 
-    return { connect, run, inject, showTab, closeTab, tabIdOf: id => tabsByAccount.get(id) ?? null, blockedMainland: () => [...blockedMainland] };
+    // 额度检测（目前 Muse）：容器隐藏标签打开用量页读取，失败切可见重试一次；读完关标签
+    async function checkUsage(cookieStoreId, visible) {
+      let tab = await workerTab(cookieStoreId, !!visible);
+      let r = await inject(tab.id, 'usage').catch(e => ({ ok: false, error: e.message || String(e) }));
+      if (!r?.ok && !visible && r?.code !== 'login') {
+        tab = await workerTab(cookieStoreId, true);
+        r = await inject(tab.id, 'usage').catch(e => ({ ok: false, error: e.message || String(e) }));
+      }
+      await closeTab(cookieStoreId).catch(() => {});
+      return r;
+    }
+
+    return { connect, run, inject, showTab, closeTab, checkUsage, tabIdOf: id => tabsByAccount.get(id) ?? null, blockedMainland: () => [...blockedMainland] };
   }
 
   root.BAMGenRunner = { createGenRunner, _pure: { isMp4Head, isImageHead, headOkFor, CFG } };
