@@ -12,6 +12,20 @@
   // 表格文本 ≤2000 万字符、行 ≤5000、列 ≤64、单元格 ≤20000 字符；单次拖放/文件夹扫描 ≤5000 个文件、
   // 图片 ≤1000 张（单图字节/像素上限见 tasks-core 的 Tk.IMG_LIMITS：50MB、8000×8000/64MP）。
   const LIM = { tableChars: 20 * 1000 * 1000, rows: 5000, cols: 64, cell: 20000, dropFiles: 5000, images: (Tk.IMG_LIMITS && Tk.IMG_LIMITS.count) || 1000 };
+  // 图标由样式任务提供 window.BAMIcons.svg(id)；没有就只显示文字，不报错。
+  const icon = (name) => {
+    try {
+      const v = window.BAMIcons?.svg?.(name) || window.BAMPlatformIcons?.el?.(name);
+      if (!v) return null;
+      const w = el('span', 'ico'); w.setAttribute('aria-hidden', 'true');
+      if (typeof v === 'string') w.innerHTML = v; else w.append(v);
+      return w;
+    } catch { return null; }
+  };
+  const badgeModel = () => {
+    const res = [...new Set(allSegs().map(g => g.resolution || '720p'))];
+    return `Omni · ${res.length ? res.join('/') : '720p'} · x1`;
+  };
   const uid = p => `${p}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
   const newSeg = (extra = {}) => ({
@@ -228,8 +242,8 @@
     const t = totals(), probs = problems();
     box.replaceChildren();
     box.append(el('h2', '', X.summaryTitle));
-    const dl = el('dl', 'sum');
-    for (const [k, v] of [[X.sumProducts, t.products], [X.sumSegs, t.segs], [X.sumVideos, t.segs], ['预计消耗秒数', `${t.seconds} 秒`]]) {
+    const dl = el('dl', 'sum preview-rows');
+    for (const [k, v] of [[X.sumProducts, t.products], ['总片段数', t.segs], ['预估总消耗秒数', `${t.seconds} 秒`]]) {
       dl.append(el('dt', '', k), el('dd', '', String(v)));
     }
     box.append(dl);
@@ -238,8 +252,10 @@
     const remain = promo
       ? `本月还可生成约 ${accts.reduce((n, a) => n + (a.remainingClips || 0), 0)} 条（促销口径）`
       : `本月剩余额度约 ${accts.reduce((n, a) => n + (a.remainingSeconds || 0), 0)} 秒`;
-    box.append(el('p', 'small muted', `可用账号 ${accts.length} 个，${remain}`));
-    if (!accts.length) box.append(el('p', 'small warn', '现在没有可用账号（可以先提交，等有账号时自动开始；账号在「账号池 → Google Vids」勾选）。'));
+    const badge = el('p', 'badge-model model-pill model-pill', `${badgeModel()}（按秒计费，3~15 秒/条）`);
+    box.append(badge);
+    box.append(el('p', 'small muted', `Vids 账号池：可用 ${accts.length} 个 · ${remain}`));
+    if (!accts.length) box.append(el('p', 'small warn', '现在没有可用账号（可以先提交，等有账号时自动开始；账号在「账号池 → Vids」勾选）。'));
     else if (promo && t.segs > accts.reduce((n, a) => n + (a.remainingClips || 0), 0)) {
       box.append(el('p', 'small warn', '条数不够：超出的部分会排队，等下月额度恢复后继续。'));
     } else if (!promo && t.seconds > accts.reduce((n, a) => n + (a.remainingSeconds || 0), 0)) {
@@ -251,10 +267,10 @@
       if (probs.length > 8) ul.append(el('li', 'muted small', `…还有 ${probs.length - 8} 个问题`));
       box.append(ul);
     }
-    const sub = Tk.btn(X.submit, submit, 'primary wide');
+    const sub = Tk.btn('提交 Vids 任务', submit, 'primary wide');
     sub.disabled = !t.segs || submitting;
     box.append(sub);
-    box.append(Tk.btn(X.clearAll, clearAll, 'wide'));
+    box.append(Tk.btn('清空全部内容', clearAll, 'wide'));
   }
   Tk.refreshVidsSide = () => { if (S && $('vids-side')) renderSide(); };
 
@@ -313,13 +329,13 @@
   // ---- 片段行 ----
   function segRow(p, pi, g, si, isRedo) {
     const row = el('div', 'seg'); row.dataset.key = g.key;
-    const ta = el('textarea'); ta.rows = 2;
+    const ta = el('textarea', 'prompt-box'); ta.rows = 2;
     ta.placeholder = '这个片段的提示词（文生写画面+动作+对白；图生写动作描述）';
     ta.value = g.prompt || '';
     ta.oninput = () => { g.prompt = ta.value; save(); renderSide(); };
-    const pics = el('div', 'sthumbs');
+    const pics = el('div', 'sthumbs slot-grid');
     (g.images || []).forEach((img, idx) => {
-      const th = el('div', 'task-thumb'); th.title = `${img.name}（点击换图）`;
+      const th = el('div', 'task-thumb ref-slot'); th.title = `${img.name}（点击换图）`;
       const im = el('img'); im.alt = img.name;
       Tk.thumb(img.id).then(u => { if (u) im.src = u; });
       th.append(im);
@@ -330,7 +346,7 @@
       pics.append(th);
     });
     if ((g.images || []).length < MAX_REFS) {
-      const add = el('div', 'task-thumb empty');
+      const add = el('div', 'task-thumb empty ref-slot');
       add.title = g.images?.length ? `添加参考图（${g.images.length}/${MAX_REFS}）` : '添加图片（不加就是文生视频）';
       add.append(el('span', '', g.images?.length ? `+${g.images.length}` : '文/图'));
       add.onclick = () => pickImages(files => addToSeg(g, files));
@@ -339,7 +355,7 @@
     if (!(g.images || []).length && g.imageName) {
       pics.append(el('span', 'muted small', `等图：${g.imageName}`));
     }
-    const sset = el('div', 'sset');
+    const sset = el('div', 'sset field-row');
     const maxDur = effMode(g) === 'animate' ? 10 : 15;
     // 超限不静默改小：保留用户选的值并在右侧问题清单明说，改不改由用户定
     const durOpts = Array.from({ length: maxDur - 2 }, (_, i) => `${i + 3}秒`);
@@ -427,12 +443,15 @@
     const box = $('vids-create'); if (!box) return;
     S = S || load();
     const grid = el('div', 'create-grid'), main = el('div', 'col-main');
-    const head = el('div', 'sec-h');
-    head.append(el('h2', '', X.contentTitle), el('span', 'muted small', 'Google Vids · Omni'));
+    const head = el('div', 'sec-h field-row create-head');
+    const badge = el('span', 'badge-model model-pill model-pill');
+    const bic = icon('vids');
+    if (bic) badge.append(bic);
+    badge.append(document.createTextNode(badgeModel()));
+    head.append(el('h2', '', X.contentTitle), badge);
     head.append(el('span', 'grow'));
-    const fields = el('div');
-    fields.style.display = 'flex'; fields.style.gap = '8px 14px'; fields.style.flexWrap = 'wrap'; fields.style.alignItems = 'center';
-    const modeLab = el('label', 'field batch-field'); modeLab.append(el('span', '', '生成方式'));
+    const fields = el('div', 'field-row head-fields');
+    const modeLab = el('label', 'field field-row batch-field'); modeLab.append(el('span', '', '生成方式'));
     const modeSel = el('select');
     for (const [v, label] of [['auto', '自动'], ['create', '文生视频'], ['animate', '图生视频']]) {
       modeSel.append(Object.assign(el('option', '', label), { value: v }));
@@ -441,7 +460,7 @@
     modeSel.title = '自动：有图走图生视频（Animate），无图走文生视频（Create）';
     modeSel.onchange = () => { S.mode = modeSel.value; save(); render(); };
     modeLab.append(modeSel);
-    const batchLab = el('label', 'field batch-field'); batchLab.append(el('span', '', X.batchName));
+    const batchLab = el('label', 'field field-row batch-field'); batchLab.append(el('span', '', X.batchName));
     batchLab.title = '也是下载文件夹的名字';
     const batchInp = el('input'); batchInp.type = 'text'; batchInp.value = S.batchName || '';
     batchInp.oninput = () => { S.batchName = batchInp.value; save(); renderSide(); };
@@ -451,18 +470,28 @@
     main.append(head);
 
     const drop = el('div', 'drop');
-    drop.append(el('div', 'drop-t', '拖入图片或文件夹，或直接粘贴 Excel 表格（Ctrl+V）'));
-    const btnRow = el('div', 'row center wrap');
+    drop.append(el('div', 'drop-t', '拖入图片或文件夹（0~7 张/片段：无图文生、有图图生），也可粘贴表格（Ctrl+V）或点「导入表格文件」'));
+    const btnRow = el('div', 'row center wrap drop-btns');
+    const fileInp = el('input'); fileInp.type = 'file'; fileInp.hidden = true;
+    fileInp.accept = '.csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain';
+    fileInp.onchange = async () => {
+      const f = fileInp.files[0]; fileInp.value = '';
+      if (!f) return;
+      if (f.size > LIM.tableChars) return toast('表格文件超过 20 MB 上限，请拆分后再导入', true);
+      importTable(await f.text());
+    };
     btnRow.append(
       Tk.btn(X.pickImages, () => pickImages(addAsProducts)),
       Tk.btn(X.pickFolder, () => pickImages(addAsProducts, true)),
-      Tk.btn(X.newProduct, () => { S.products.push(newProduct(`任务${S.products.length + 1}`)); save(); render(); })
+      Tk.btn('+ 新建空任务', () => { S.products.push(newProduct(`任务${S.products.length + 1}`)); save(); render(); }),
+      Tk.btn('导入表格文件', () => fileInp.click()),
+      fileInp
     );
     drop.append(btnRow);
     main.append(drop);
 
     if (S.redo.length) {
-      const card = el('div', 'pcard redo');
+      const card = el('div', 'pcard redo card');
       const ph = el('div', 'phead');
       ph.append(el('span', 'pno', '↻'), el('b', '', X.redoTitle), el('span', 'gm', X.redoHelp));
       card.append(ph);
@@ -470,7 +499,7 @@
       main.append(card);
     }
     S.products.forEach((p, pi) => {
-      const card = el('div', 'pcard');
+      const card = el('div', 'pcard card');
       const ph = el('div', 'phead');
       const name = el('input', 'pname'); name.type = 'text'; name.value = p.name || '';
       name.placeholder = `任务${pi + 1}`;
@@ -501,7 +530,7 @@
       main.append(card);
     });
 
-    const side = el('aside', 'col-side card'); side.id = 'vids-side';
+    const side = el('aside', 'col-side card preview-card'); side.id = 'vids-side';
     grid.append(main, side);
     box.replaceChildren(grid);
     renderSide();
@@ -558,7 +587,7 @@
     Tk.store.set('createPlat', 'vids');
     Tk.showTab('create');
     if (Tk.showVidsCreate) Tk.showVidsCreate(); else render();
-    toast('已载入到 Google Vids 新建任务，修改后点右侧「提交到任务队列」');
+    toast('已载入到 Google Vids 新建任务，修改后点右侧「提交 Vids 任务」');
   };
 
   Tk.createModules = Tk.createModules || {};

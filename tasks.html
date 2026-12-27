@@ -15,8 +15,8 @@
 <main>
   <!-- ===== 新建任务 ===== -->
   <section id="tab-create" class="tab" hidden>
-    <div class="card bar">
-      <span class="lbl" data-t="platform"></span><div id="platforms" class="chips"></div>
+    <div class="card bar platform-bar">
+      <span class="lbl" data-t="platform"></span><div id="platforms" class="chips plat-chips"></div>
     </div>
     <div id="rh-create" hidden></div>
     <div id="dola-create" hidden></div>
@@ -60,11 +60,14 @@
 
   <!-- ===== 账号池 ===== -->
   <section id="tab-accounts" class="tab" hidden>
-    <div class="card bar"><span class="lbl" data-t="platform"></span><div id="acct-platforms" class="chips"></div><span class="grow"></span><button id="acct-import" type="button" class="sm" title="从账号配置文件导入（账号、登录 Cookie、密码、Gemini Key）">导入配置</button><button id="acct-export" type="button" class="sm" title="把全部账号导出成加密的配置文件，换电脑时导入">导出配置</button></div>
-    <div class="card">
-      <div class="row acct-toolbar" id="acct-toolbar"><nav id="acct-stats" class="filters" aria-label="账号状态筛选"></nav><input id="acct-search" type="search" placeholder="搜索账号" aria-label="搜索账号" autocomplete="off" spellcheck="false"><span class="grow"></span><span class="muted" id="credit-total"></span></div>
-      <p class="muted small" id="acct-help"></p>
-      <div class="table-wrap"><table id="account-table"><thead></thead><tbody></tbody></table></div>
+    <div class="acct-layout">
+      <aside class="card acct-nav-card"><nav id="acct-platforms" class="acct-nav" aria-label="账号池平台"></nav></aside>
+      <div class="card acct-main-card">
+        <div class="acct-head"><div class="acct-title" id="acct-title"></div><span class="grow"></span><span class="muted acct-summary" id="credit-total"></span></div>
+        <div class="row acct-toolbar" id="acct-toolbar"><nav id="acct-stats" class="filters" aria-label="账号状态筛选"></nav><span class="grow"></span><input id="acct-search" type="search" placeholder="搜索账号" aria-label="搜索账号" autocomplete="off" spellcheck="false"><button id="acct-import" type="button" class="sm" title="从账号配置文件导入（账号、登录 Cookie、密码、Gemini Key）">导入配置</button><button id="acct-export" type="button" class="sm" title="把全部账号导出成加密的配置文件，换电脑时导入">导出配置</button></div>
+        <p class="muted small" id="acct-help"></p>
+        <div class="table-wrap"><table id="account-table"><thead></thead><tbody></tbody></table></div>
+      </div>
     </div>
   </section>
 
@@ -80,6 +83,7 @@
 </main>
 <dialog id="vault-dialog" closedby="any" aria-labelledby="vault-dialog-title"></dialog>
 <div id="toast" hidden></div>
+<script src="src/platform-icons.js"></script>
 <script src="src/platforms/flow/meta.js"></script>
 <script src="src/platforms/dola/meta.js"></script>
 <script src="src/platforms/vids/meta.js"></script>

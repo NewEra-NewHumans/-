@@ -95,7 +95,7 @@
 
   function tile(list, i, label, max, free = true) {
     const v = list[i];
-    const box = el('div', 'rh-tile' + (v ? ' has' : ''));
+    const box = el('div', 'rh-tile ref-slot image-slot' + (v ? ' has' : ''));
     box.title = v ? v.name : '';
     const pick = el('input'); pick.type = 'file'; pick.accept = 'image/*'; pick.multiple = true; pick.hidden = true;
     pick.onchange = () => { fillImages(list, pick.files, i, max, free); pick.value = ''; };
@@ -140,7 +140,7 @@
   function segStrip(list, show, max) {
     const filled = list.reduce((n, x, k) => (x ? k + 1 : n), 0);
     const n = Math.min(max, Math.max(show, filled));
-    const row = el('div', 'rh-grid3');
+    const row = el('div', 'rh-grid3 slot-grid');
     for (let i = 0; i < n; i++) row.append(tile(list, i, `图 ${i + 1}`, max));
     if (filled >= n && n < max) {
       const more = el('button', 'rh-more-tile', '+'); more.type = 'button'; more.title = '再加图片';
@@ -161,7 +161,7 @@
 
   // ---- prompt box + optional Gemini prompt optimization ----
   function optChip(d) {
-    const b = el('button', 'rh-opt'); b.type = 'button'; b.title = '生成词优化：提交时可选用 Gemini 优化生成词';
+    const b = el('button', 'rh-opt switch-chip'); b.type = 'button'; b.title = '生成词优化：提交时可选用 Gemini 优化生成词';
     const sync = () => { b.classList.toggle('on', !!d.opt); b.setAttribute('aria-pressed', String(!!d.opt)); };
     b.append(el('i'), el('span', '', '优化'));
     b.onclick = () => { d.opt = !d.opt; save(); sync(); };
@@ -170,7 +170,7 @@
   }
 
   function promptBox(holder, ph, opt) {
-    const wrap = el('div', 'rh-pwrap');
+    const wrap = el('div', 'rh-pwrap prompt-box');
     const ta = el('textarea', 'rh-prompt'); ta.placeholder = ph; ta.value = holder.prompt || '';
     const count = el('span', 'rh-pcount');
     const clr = Tk.btn('清空', () => { holder.prompt = ''; ta.value = ''; save(); mark(); ta.focus(); }, 'rh-pclear', '清空生成词');
@@ -187,7 +187,7 @@
   }
 
   // ---- header row: 任务名称 + 模型 / 时长（滑块 + 步进数字框，支持 4~10秒 / 4~15秒 / 30秒） / 比例 ----
-  const pf = (label, ctl) => { const f = el('div', 'rh-pf'); f.append(el('span', 'muted', label), ctl); return f; };
+  const pf = (label, ctl) => { const f = el('div', 'rh-pf field-row'); f.append(el('span', 'muted', label), ctl); return f; };
   const RATIOS = [
     ['9:16', '9:16'],
     ['16:9', '16:9'],
@@ -224,7 +224,7 @@
     paint(cur);
     range.title = isFast ? '拖动调整时长（4～10 秒）' : '拖动调整时长（4～15 秒，右侧可输入最高 30 秒）';
 
-    const stepBox = el('div', 'rh-step');
+    const stepBox = el('div', 'rh-step stepper');
     const num = el('input');
     num.type = 'number';
     num.min = String(sliderMin);
@@ -278,8 +278,8 @@
   }
 
   function headRow(m, d) {
-    const row = el('div', 'rh-head');
-    const name = el('input', 'rh-name'); name.type = 'text'; name.maxLength = 80;
+    const row = el('div', 'rh-head field-row');
+    const name = el('input', 'rh-name task-name tname'); name.type = 'text'; name.maxLength = 80;
     name.placeholder = '任务名称（选填）'; name.value = d.name || '';
     name.oninput = () => { d.name = name.value; save(); };
 
@@ -427,8 +427,8 @@
 
   function composer() {
     const m = mod(S.module), d = draft();
-    const card = el('div', 'card rh-comp' + (editing ? ' editing' : ''));
-    const tabs = el('div', 'rh-tabs');
+    const card = el('div', 'card rh-comp composer-card' + (editing ? ' editing' : ''));
+    const tabs = el('div', 'rh-tabs seg seg-tabs mode-tabs');
     for (const x of MODULES) {
       const b = Tk.btn(x.name, () => {
         if (editing) return toast('请先保存或取消当前编辑', true);
@@ -469,7 +469,7 @@
     const box = $('dola-side'); if (!box) return;
     box.replaceChildren();
     const head = el('div', 'rh-bh');
-    head.append(el('h2', '', '制作批次'), el('span', 'rh-count', String(S.batch.length)));
+    head.append(el('h2', '', '制作批次'), el('span', 'rh-count badge-count count-badge', String(S.batch.length)));
     box.append(head);
     if (!S.batch.length) box.append(el('p', 'muted small rh-empty', '还没有待生成的任务'));
     const list = el('div', 'rh-blist');
@@ -528,7 +528,7 @@
     if (!MODULES.some(m => m.id === S.module)) S.module = 'multi';
     const grid = el('div', 'create-grid'), main = el('div', 'col-main');
     main.append(composer());
-    const side = el('aside', 'col-side card rh-side'); side.id = 'dola-side';
+    const side = el('aside', 'col-side card rh-side batch-card'); side.id = 'dola-side';
     grid.append(main, side);
     box.replaceChildren(grid);
     renderBatch();

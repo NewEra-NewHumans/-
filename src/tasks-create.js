@@ -33,26 +33,37 @@
     else if (Tk.createModules.flow?.renderAll) Tk.createModules.flow.renderAll();
   }
 
+  // 胶囊顺序与参考版面一致；注册表里没有的 RunningHub / Colab 在这里补上，Dola 排在 Colab 后。
+  const PILL_ORDER = ['flow', 'vids', 'chatgpt', 'dreamina', 'muse', 'runninghub', 'colab', 'dola'];
   function renderPlatforms() {
     const pl = $('platforms'); if (!pl) return;
     pl.replaceChildren();
     const flowPlat = Tk.createModules.flow?.getPlatform?.() || 'flow';
-    for (const p of window.BAMPlatforms.list()) {
-      const isOn = !isRh() && !isColab() && ((p.id === 'dola' && isDola()) || (p.id === 'vids' && isVids()) || (GEN_PLATS.includes(p.id) && activePlat() === p.id) || (p.id !== 'dola' && p.id !== 'vids' && !GEN_PLATS.includes(p.id) && !isDola() && !isVids() && !isGen() && flowPlat === p.id));
-      const b = Tk.btn(p.ready ? p.name : `${p.name} · ${X.soon}`, () => {
+    const icons = window.BAMPlatformIcons;
+    const entries = window.BAMPlatforms.list().map(p => ({ id: p.id, name: p.name, ready: p.ready }));
+    if (RH_ON && !entries.some(p => p.id === 'runninghub')) entries.push({ id: 'runninghub', name: 'RunningHub', ready: true });
+    if (!entries.some(p => p.id === 'colab')) entries.push({ id: 'colab', name: 'Colab', ready: true });
+    const rank = id => { const i = PILL_ORDER.indexOf(id); return i < 0 ? PILL_ORDER.length : i; };
+    entries.sort((a, b) => (a.id === 'more') - (b.id === 'more') || rank(a.id) - rank(b.id));
+    for (const p of entries) {
+      const isOn = p.id === 'runninghub' ? isRh()
+        : p.id === 'colab' ? isColab()
+        : !isRh() && !isColab() && ((p.id === 'dola' && isDola()) || (p.id === 'vids' && isVids()) || (GEN_PLATS.includes(p.id) && activePlat() === p.id) || (p.id !== 'dola' && p.id !== 'vids' && !GEN_PLATS.includes(p.id) && !isDola() && !isVids() && !isGen() && flowPlat === p.id));
+      const short = icons ? icons.shortName(p.id, p.name) : p.name;
+      const b = Tk.btn(p.ready ? short : `${short} · ${X.soon}`, () => {
         if (!p.ready) return;
+        if (p.id === 'runninghub') { if (!isRh()) { Tk.store.set('createPlat', 'runninghub'); renderPlatforms(); } return; }
+        if (p.id === 'colab') { if (!isColab()) { Tk.store.set('createPlat', 'colab'); renderPlatforms(); } return; }
         Tk.store.set('createPlat', p.id);
         if (p.id !== 'dola' && p.id !== 'vids' && !GEN_PLATS.includes(p.id) && Tk.createModules.flow?.setPlatform) Tk.createModules.flow.setPlatform(p.id);
         renderPlatforms();
-      }, isOn ? 'on' : '');
+      }, 'plat-pill' + (isOn ? ' on' : ''), p.name);
       b.disabled = !p.ready;
+      b.dataset.plat = p.id;
+      b.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+      if (icons) icons.decorate(b, p.id);
       pl.append(b);
     }
-    const more = [...pl.children].find(b => b.disabled) || null;
-    if (RH_ON) {
-      pl.insertBefore(Tk.btn('RunningHub', () => { if (!isRh()) { Tk.store.set('createPlat', 'runninghub'); renderPlatforms(); } }, isRh() ? 'on' : ''), more);
-    }
-    pl.insertBefore(Tk.btn('Colab', () => { if (!isColab()) { Tk.store.set('createPlat', 'colab'); renderPlatforms(); } }, isColab() ? 'on' : ''), more);
     showPlat();
   }
 

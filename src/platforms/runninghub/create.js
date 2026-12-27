@@ -94,7 +94,7 @@
   }
   function tile(list, i, label, max, free = true) {
     const v = list[i];
-    const box = el('div', 'rh-tile' + (v ? ' has' : ''));
+    const box = el('div', 'rh-tile ref-slot image-slot' + (v ? ' has' : ''));
     box.title = v ? v.name : '';
     const pick = el('input'); pick.type = 'file'; pick.accept = 'image/*'; pick.multiple = true; pick.hidden = true;
     pick.onchange = () => { fillImages(list, pick.files, i, max, free); pick.value = ''; };
@@ -124,7 +124,7 @@
   function strip(list, min, max, labelFn) {
     const last = list.reduce((n, x, k) => (x ? k + 1 : n), 0);
     const n = Math.min(max, Math.max(min, last + 1));
-    const row = el('div', 'rh-strip');
+    const row = el('div', 'rh-strip slot-grid');
     for (let i = 0; i < n; i++) row.append(tile(list, i, labelFn(i), max, false));
     return row;
   }
@@ -132,7 +132,7 @@
   // 数字人每段：一行 3 张；放满后下面一条细“＋”再开一行，最多 max 张
   function segStrip(list, show, max) {
     const filled = list.reduce((n, x, k) => (x ? k + 1 : n), 0), n = Math.min(max, Math.max(show, filled));
-    const row = el('div', 'rh-grid3');
+    const row = el('div', 'rh-grid3 slot-grid');
     for (let i = 0; i < n; i++) row.append(tile(list, i, `图 ${i + 1}`, max));
     if (filled >= n && n < max) {
       const more = el('button', 'rh-more-tile', '+'); more.type = 'button'; more.title = '再加图片';
@@ -156,7 +156,7 @@
     setTimeout(() => URL.revokeObjectURL(u), 2000);
   }
   function audioBox(d) {
-    const box = el('div', 'rh-audio' + (d.audio ? ' has' : ''));
+    const box = el('div', 'rh-audio drop audio-drop audio-slot' + (d.audio ? ' has' : ''));
     const pick = el('input'); pick.type = 'file'; pick.accept = 'audio/*'; pick.hidden = true;
     pick.onchange = () => { if (pick.files[0]) setAudio(d, pick.files[0]); pick.value = ''; };
     box.addEventListener('dragover', e => { e.preventDefault(); e.stopPropagation(); box.classList.add('over'); });
@@ -282,7 +282,7 @@
 
   // 生成词优化开关：放在生成词框右下角，一个任务一个设置（数字人每段的框里都有，改一个其余跟着变）
   function optChip(d) {
-    const b = el('button', 'rh-opt'); b.type = 'button'; b.title = '生成词优化：提交时用 Gemini 优化生成词';
+    const b = el('button', 'rh-opt switch-chip'); b.type = 'button'; b.title = '生成词优化：提交时用 Gemini 优化生成词';
     const sync = () => { b.classList.toggle('on', !!d.opt); b.setAttribute('aria-pressed', String(!!d.opt)); };
     b.append(el('i'), el('span', '', '优化'));
     b.onclick = () => { d.opt = !d.opt; save(); document.querySelectorAll('#rh-create .rh-opt').forEach(x => x.sync && x.sync()); };
@@ -291,7 +291,7 @@
   }
   // 生成词框：上面是输入区，下面一条工具栏（左：字数；右：清空、生成词优化），和输入框是一个整体。
   function promptBox(holder, ph, opt) {
-    const wrap = el('div', 'rh-pwrap');
+    const wrap = el('div', 'rh-pwrap prompt-box');
     const ta = el('textarea', 'rh-prompt'); ta.placeholder = ph; ta.value = holder.prompt || '';
     const count = el('span', 'rh-pcount');
     const clr = Tk.btn('清空', () => { holder.prompt = ''; ta.value = ''; save(); mark(); ta.focus(); }, 'rh-pclear', '清空生成词');
@@ -305,7 +305,7 @@
 
   // ---- parameters ----
   function stepper(obj, key, { min, max, step = 1, btnStep = step, unit, onChange }) {
-    const box = el('div', 'rh-step');
+    const box = el('div', 'rh-step stepper');
     const v = el('input'); v.type = 'number'; v.min = min; v.max = max; v.step = step; v.value = obj[key];
     const set = n => {
       const raw = Number(n);
@@ -319,9 +319,9 @@
     box.append(Tk.btn('+', () => set(obj[key] + btnStep)));
     return box;
   }
-  const pf = (label, ctl) => { const f = el('div', 'rh-pf'); f.append(el('span', 'muted', label), ctl); return f; };
+  const pf = (label, ctl) => { const f = el('div', 'rh-pf field-row'); f.append(el('span', 'muted', label), ctl); return f; };
   function switchEl(label, on, set, title) {
-    const l = el('label', 'rh-switch'), cb = el('input'); cb.type = 'checkbox'; cb.checked = !!on;
+    const l = el('label', 'rh-switch switch'), cb = el('input'); cb.type = 'checkbox'; cb.checked = !!on;
     cb.onchange = () => set(cb.checked); if (title) l.title = title;
     l.append(cb, el('span', 'knob'), el('span', '', label));
     return l;
@@ -334,14 +334,16 @@
     return sel;
   }
   function headRow(m, d) {
-    const row = el('div', 'rh-head');
-    const name = el('input', 'rh-name'); name.type = 'text'; name.maxLength = 80; name.placeholder = '任务名称（选填）'; name.value = d.name;
+    const row = el('div', 'rh-head field-row');
+    const name = el('input', 'rh-name task-name tname'); name.type = 'text'; name.maxLength = 80; name.placeholder = '任务名称（选填）'; name.value = d.name;
     name.oninput = () => { d.name = name.value; save(); };
-    const ps = el('div', 'rh-hparams');
+    const ps = el('div', 'rh-hparams field-row composer-params param-row');
     if (m.duration) ps.append(pf('时长', stepper(d, 'duration', { min: 1, max: 30, unit: '秒' })));
     if (m.res) { d.res = Math.max(RES.min, Math.min(RES.max, Number(d.res) || m.res)); ps.append(pf('分辨率', stepper(d, 'res', { ...RES, unit: 'MP' }))); }
     if (m.aspect) { if (!ASPECTS.some(a => a[0] === d.aspect)) d.aspect = '9:16'; ps.append(pf('比例', aspectPick(d))); }
-    row.append(name, ps);
+    const nameRow = el('div', 'field-row composer-name-row param-row');
+    nameRow.append(name);
+    row.append(nameRow, ps);
     return row;
   }
 
@@ -446,17 +448,18 @@
 
   function composer() {
     const m = mod(S.module), d = draft();
-    const card = el('div', 'card rh-comp' + (editing ? ' editing' : ''));
-    const tabs = el('div', 'rh-tabs');
+    const card = el('div', 'card rh-comp composer-card' + (editing ? ' editing' : ''));
+    const tabs = el('div', 'rh-tabs seg seg-tabs mode-tabs');
     for (const x of MODULES) {
       const b = Tk.btn(x.name, () => { if (editing) return toast('请先保存或取消当前编辑', true); if (S.module !== x.id) { S.module = x.id; save(); render(); } }, S.module === x.id ? 'on' : '');
+      b.setAttribute('aria-pressed', String(S.module === x.id));
       tabs.append(b);
     }
     tabs.append(el('span', 'grow'));
     if (editing) tabs.append(el('span', 'rh-editing', '正在编辑批次里的任务'));
     else tabs.append(Tk.btn('清空', clearDraft, 'ghost sm', '清空当前填写的内容'));
     card.append(tabs, headRow(m, d));
-    const body = el('div', 'rh-cbody');
+    const body = el('div', 'rh-cbody composer-body');
     let ta = null;
     if (m.prompt) ta = promptBox(d, m.id === 'inf' ? '生成词（选填）' : '生成词', m.opt ? d : null);
     if (m.images && m.images.labels) {
@@ -466,14 +469,14 @@
       if (ta) right.append(ta);
       pair.append(right); body.append(pair);
     } else if (m.images) {
-      const pair = el('div', 'rh-seg-b rh-multi');
+      const pair = el('div', 'rh-seg-b rh-multi slot-prompt-row');
       pair.append(segStrip(d.images, 3, m.images.max));
       if (ta) pair.append(ta);
       body.append(pair);
     } else if (m.audio) body.append(audioBox(d));
     if (m.segments) body.append(segments(d, m));
     card.append(body);
-    const foot = el('div', 'rh-foot');
+    const foot = el('div', 'rh-foot composer-foot');
     foot.append(switchEl('Plus 高显存', d.plus, v => { d.plus = v; save(); }), el('span', 'grow'));
     if (editing) foot.append(Tk.btn('取消', cancelEdit), Tk.btn('保存修改', addToBatch, 'primary'));
     else foot.append(Tk.btn('加入批次', addToBatch), Tk.btn(submitting ? '提交中…' : '立即生成', submitCurrent, 'primary'));
@@ -488,7 +491,7 @@
   function renderBatch() {
     const box = $('rh-side'); if (!box) return;
     box.replaceChildren();
-    const head = el('div', 'rh-bh'); head.append(el('h2', '', '制作批次'), el('span', 'rh-count', String(S.batch.length)));
+    const head = el('div', 'rh-bh'); head.append(el('h2', '', '制作批次'), el('span', 'rh-count badge-count count-badge', String(S.batch.length)));
     box.append(head);
     if (!S.batch.length) box.append(el('p', 'muted small rh-empty', '还没有待生成的任务'));
     const list = el('div', 'rh-blist');
@@ -513,7 +516,7 @@
       list.append(it);
     });
     box.append(list);
-    const sub = Tk.btn(S.batch.length ? `全部提交 ${S.batch.length} 个` : '全部提交', () => submitItems(clone(S.batch), true), 'primary wide'); sub.disabled = submitting || !S.batch.length;
+    const sub = Tk.btn('全部提交', () => submitItems(clone(S.batch), true), 'primary wide', S.batch.length ? `提交制作批次里的 ${S.batch.length} 个任务` : ''); sub.disabled = submitting || !S.batch.length;
     box.append(sub);
     const clr = Tk.btn('清空批次', async () => {
       if (!(await Tk.ask(`清空制作批次里的 ${S.batch.length} 个任务？`, '清空', true))) return;
@@ -533,7 +536,7 @@
     S = S || load();
     const grid = el('div', 'create-grid'), main = el('div', 'col-main');
     main.append(composer());
-    const side = el('aside', 'col-side card rh-side'); side.id = 'rh-side';
+    const side = el('aside', 'col-side card rh-side batch-card'); side.id = 'rh-side';
     grid.append(main, side); box.replaceChildren(grid);
     renderBatch();
   }

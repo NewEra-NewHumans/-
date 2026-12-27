@@ -20,7 +20,10 @@
     $('run-state').textContent = none ? X.runNone : '';
     $('run-state').className = 'pill' + (none ? ' bad' : '');
     $('run-state').hidden = !none;
-    $('toggle-run').textContent = settings.running ? X.pause : X.start;
+    const runBtn = $('toggle-run');
+    runBtn.textContent = settings.running ? X.pause : X.start;
+    runBtn.classList.toggle('is-running', !!settings.running);
+    runBtn.setAttribute('aria-pressed', settings.running ? 'true' : 'false');
     $('global-hint').hidden = !hint; $('global-hint').textContent = hint; $('global-hint').classList.toggle('bad', hint.startsWith(X.hintNonePrefix));
     const choices = d.concurrencyChoices || [2, 4, 6, 8, 10, 15];
     if ($('concurrency').options.length !== choices.length) $('concurrency').replaceChildren(...choices.map(n => Object.assign(el('option', '', String(n)), { value: String(n) })));

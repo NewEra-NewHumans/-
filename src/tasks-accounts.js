@@ -398,6 +398,83 @@
     render();
   }
 
+  // 左侧分组导航：只放已有真实入口的平台。
+  // 视频生成 / 图像生成来自注册表与各账号模块；语音与接口目前只有 Gemini Key 池
+  // （src/platforms/gemini/accounts.js）。ElevenLabs 在控制台里没有账号入口
+  // （只有后台 ai-control 的 elevenlabs_keys 字段、tts-data.js 是 Gemini TTS 音色表），不造假入口。
+  const ACCT_GROUPS = [
+    ['视频生成', ['flow', 'vids', 'dreamina', 'muse', 'runninghub', 'colab', 'dola']],
+    ['图像生成', ['chatgpt']],
+    ['语音与接口', ['gemini']]
+  ];
+  const ACCT_NAMES = { runninghub: 'RunningHub', colab: 'Colab', gemini: 'Gemini' };
+  const acctName = id => {
+    const icons = window.BAMPlatformIcons;
+    const full = ACCT_NAMES[id] || window.BAMPlatforms?.get?.(id)?.name || id;
+    return icons ? icons.shortName(id, full) : full;
+  };
+  let helpOpen = true;
+
+  function renderAcctNav(rhOn) {
+    const pl = $('acct-platforms'); if (!pl) return;
+    pl.replaceChildren();
+    const icons = window.BAMPlatformIcons;
+    for (const [group, ids] of ACCT_GROUPS) {
+      const visible = ids.filter(id => id !== 'runninghub' || rhOn);
+      if (!visible.length) continue;
+      pl.append(el('div', 'acct-nav-group', group));
+      for (const id of visible) {
+        const meta = window.BAMPlatforms?.get?.(id);
+        const ready = meta ? meta.ready : true;
+        const b = Tk.btn(ready ? acctName(id) : `${acctName(id)} · ${X.soon}`,
+          () => switchPlat(id), 'acct-nav-item' + (platId === id ? ' on' : ''), meta?.name || acctName(id));
+        b.disabled = !ready;
+        b.dataset.plat = id;
+        if (platId === id) b.setAttribute('aria-current', 'page');
+        if (icons) icons.decorate(b, id);
+        pl.append(b);
+      }
+    }
+  }
+
+  function renderAcctTitle() {
+    const box = $('acct-title'); if (!box) return;
+    const icons = window.BAMPlatformIcons;
+    const name = el('span', 'acct-title-name', acctName(platId));
+    const helpBtn = Tk.btn('?', () => { helpOpen = !helpOpen; applyHelpVisibility(); }, 'acct-help-btn', '平台说明');
+    helpBtn.setAttribute('aria-label', '平台说明');
+    helpBtn.setAttribute('aria-expanded', helpOpen ? 'true' : 'false');
+    box.replaceChildren(...(icons ? [icons.el(platId)] : []), name, helpBtn);
+  }
+  function applyHelpVisibility() {
+    const help = $('acct-help');
+    if (help) help.hidden = !helpOpen || !help.textContent.trim();
+    const btn = document.querySelector('.acct-help-btn');
+    if (btn) btn.setAttribute('aria-expanded', helpOpen ? 'true' : 'false');
+  }
+
+  // 表头对齐参考版面：参与 / 账号 / …（各平台自己的数据列如积分、账本保留）… / 状态 / 操作。
+  // 现有账号数据没有「最近使用」字段（只有 Dola 后台内部 lastUsedAt，未下发到控制台），不编造该列。
+  function alignAccountTable() {
+    const table = $('account-table');
+    const hr = table?.tHead?.rows?.[0];
+    if (!hr) return;
+    [...hr.children].forEach((th, i, cells) => {
+      for (const n of th.childNodes) {
+        if (n.nodeType === 3 && n.textContent.trim() === '选择') n.textContent = ' 参与';
+      }
+      const label = th.textContent.trim();
+      if (i === cells.length - 1 && !label) th.textContent = '操作';
+      th.dataset.col = th.textContent.trim();
+    });
+    applyHelpVisibility();
+  }
+  function scheduleAlign() {
+    alignAccountTable();
+    requestAnimationFrame(alignAccountTable);
+    setTimeout(alignAccountTable, 350); // Gemini 等异步渲染的模块
+  }
+
   let platNavSig = '';
   function render() {
     wire();
@@ -408,25 +485,25 @@
     const nextPlatSig = `${platId}|${rhOn ? 1 : 0}`;
     if (platNavSig !== nextPlatSig) {
       platNavSig = nextPlatSig;
-      const pl = $('acct-platforms'); pl.replaceChildren();
-      for (const p of window.BAMPlatforms.list()) {
-        const b = Tk.btn(p.ready ? p.name : `${p.name} · ${X.soon}`, () => switchPlat(p.id), platId === p.id ? 'on' : '');
-        b.disabled = !p.ready; pl.append(b);
-      }
-      if (rhOn) pl.insertBefore(Tk.btn('RunningHub', () => switchPlat('runninghub'), platId === 'runninghub' ? 'on' : ''), pl.lastChild);
-      pl.insertBefore(Tk.btn('Colab', () => switchPlat('colab'), platId === 'colab' ? 'on' : ''), pl.lastChild);
-      pl.insertBefore(Tk.btn('Gemini', () => switchPlat('gemini'), platId === 'gemini' ? 'on' : ''), pl.lastChild);
+      renderAcctNav(rhOn);
+      renderAcctTitle();
     }
 
     $('acct-help').textContent = '';
     const mod = Tk.acctModules[platId] || Tk.acctModules.flow;
-    if (mod && typeof mod.render === 'function') return mod.render();
+    if (mod && typeof mod.render === 'function') {
+      const r = mod.render();
+      scheduleAlign();
+      return r;
+    }
+    scheduleAlign();
   }
 
   Tk.acctShared = {
     W_CHECK, W_NAME, W_STATE, COLS, int, hit, mailOf, fixCell,
     nameCell, renameAcct, ensureActionWrap, deleteAccounts, openImportDialog, clearCaches,
     getPlatId: () => platId,
+    alignAccountTable, acctName,
     render
   };
   Tk.renderAccounts = render;

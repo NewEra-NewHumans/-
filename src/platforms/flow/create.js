@@ -87,7 +87,7 @@
   }
 
   const newProduct = (name = '', segs = [newSeg()]) => ({ key: Tk.newKey(), name, open: true, segments: segs });
-  const defaults = () => { const s = {}; for (const f of plat().fields) s[f.key] = D.settings[f.key] ?? f.default; return s; };
+  const defaults = () => { const s = {}; for (const f of plat().fields) s[f.key] = D.settings[f.key] ?? f.default; s.copies = Math.max(1, Math.min(4, parseInt(D.settings.copies, 10) || 1)); return s; };
   const copiesOf = () => Math.max(1, parseInt(defaults().copies, 10) || 1);
 
   function segRefIds(g) {
@@ -349,7 +349,7 @@
     $('drop').classList.toggle('compact', segs > 0);
     if (tableView()) return renderTable(box);
     D.products.forEach((p, pi) => {
-      const card = el('div', 'pcard'); card.dataset.key = p.key;
+      const card = el('div', 'pcard card'); card.dataset.key = p.key;
       const head = el('div', 'phead');
       const fold = Tk.btn(p.open ? '▾' : '▸', () => { p.open = !p.open; afterChange(); }, 'fold');
       const name = el('input'); name.type = 'text'; name.value = p.name; name.placeholder = X.prodDefault(pi + 1); name.className = 'pname';
@@ -763,7 +763,7 @@
 
   function segRow(p, pi, g, si) {
     const row = el('div', 'seg'); row.dataset.key = g.key;
-    const ta = el('textarea'); ta.rows = 2; ta.placeholder = X.segPrompt; ta.value = g.prompt;
+    const ta = el('textarea', 'prompt-box'); ta.rows = 2; ta.placeholder = X.segPrompt; ta.value = g.prompt;
     ta.oninput = () => { g.prompt = ta.value; persist(); renderSummary(); }; ta.onkeydown = e => { if (e.isComposing || e.keyCode === 229) return; if (e.ctrlKey && e.key === 'Enter') submit(); };
     const ops = el('div', 'sops');
     ops.append(Tk.btn(X.copy, () => { p.segments.splice(si + 1, 0, { ...g, key: Tk.newKey(), name: '' }); afterChange(); }, 'sm'),
@@ -771,7 +771,7 @@
         if (p.segments.length === 1) { if (!(await Tk.ask(X.confirmDelLastSeg, X.del, true))) return; D.products.splice(pi, 1); } else p.segments.splice(si, 1);
         afterChange();
       }, 'sm danger', X.del));
-    const pics = el('div', 'sthumbs');
+    const pics = el('div', 'sthumbs slot-grid');
     if (D.platform === 'dola') {
       const refs = segRefIds(g);
       refs.forEach((id, idx) => {
@@ -806,43 +806,144 @@
     return row;
   }
 
+  // 批次字段行（对齐截图版式）：通道分段 / 模型徽标 / 视频类型·比例·时长·输出数量 /
+  // 项目策略·目标项目 / 批次名称。免费视频是当前真实通道；付费0点、图片、项目策略
+  // 后端尚无接线，禁用并标注待接入，不假装能选。视频类型/比例/时长是批次默认值，
+  // 改动会同步到已有片段（片段行里仍可逐个改）；输出数量走 settings.copies 真实接线。
   function renderBatchFields() {
     const box = $('batch-fields'); box.replaceChildren();
+    box.className = 'batch-fields';
     const s = defaults();
-    for (const f of plat().fields.filter(f => !f.perSegment && (f.key !== 'model' || (f.options && f.options.length > 1)) && (!f.showIf || f.showIf(s)))) {
-      const lab = el('label', 'field batch-field batch-opt'); lab.append(el('span', '', f.label));
-      const sel = el('select'); for (const o of optsOf(f, s)) sel.append(Object.assign(el('option', '', f.suffix ? o + f.suffix : String(o)), { value: String(o) }));
-      sel.value = String(s[f.key]);
+    const icon = (name) => {
+      try {
+        const v = window.BAMIcons?.svg?.(name) || window.BAMPlatformIcons?.el?.(name);
+        if (!v) return null;
+        const w = el('span', 'ico'); w.setAttribute('aria-hidden', 'true');
+        if (typeof v === 'string') w.innerHTML = v; else w.append(v);
+        return w;
+      } catch { return null; }
+    };
+    // 通道分段
+    const seg = el('div', 'seg seg-channel seg-control');
+    const free = Tk.btn('免费视频', null, 'on');
+    free.setAttribute('aria-pressed', 'true');
+    seg.append(free);
+    for (const label of ['付费0点', '图片']) {
+      const b = Tk.btn(label, null, '');
+      b.disabled = true;
+      b.title = `待接入：${label}通道后端尚未接线，接入后才能选（当前走免费视频通道）`;
+      seg.append(b);
+    }
+    seg.append(el('span', 'pending-tag', '付费0点/图片待接入'));
+    box.append(seg);
+    // 模型徽标 + 模型选择（已有字段保留）
+    const modelField = plat().fields.find(f => f.key === 'model');
+    const headRow = el('div', 'field-row batch-head-row');
+    if (modelField && modelField.options.length > 1) {
+      const lab = el('label', 'field field-row batch-field');
+      lab.append(el('span', '', '模型'));
+      const sel = el('select', 'badge-model-select');
+      for (const o of optsOf(modelField, s)) sel.append(Object.assign(el('option', '', String(o)), { value: String(o) }));
+      sel.value = String(s.model);
       sel.onchange = () => {
-        D.settings[f.key] = typeof f.options[0] === 'number' ? Number(sel.value) : sel.value;
-        if (f.key === 'model') {
-          fitSegments();
-          renderBatchFields();
-          afterChange({ immediate: true });
-          return;
-        }
+        D.settings.model = sel.value;
+        fitSegments();
+        renderBatchFields();
+        afterChange({ immediate: true });
+      };
+      lab.append(sel);
+      headRow.append(lab);
+    }
+    const per = plat().cost ? plat().cost({ ...s, duration: s.duration, resolution: s.resolution }) : null;
+    const badge = el('span', 'badge-model model-pill model-pill');
+    const bic = icon('flow');
+    if (bic) badge.append(bic);
+    badge.append(document.createTextNode(`${s.model || 'Flow'}${per != null ? ` · ${s.duration}约 ${per} 点/条` : ''}`));
+    headRow.append(badge);
+    box.append(headRow);
+    // 其余批次级字段（非 perSegment、非模型）保留原接线
+    const extra = plat().fields.filter(f => !f.perSegment && f.key !== 'model' && (!f.showIf || f.showIf(s)));
+    if (extra.length) {
+      const row = el('div', 'field-row batch-params');
+      for (const f of extra) {
+        const lab = el('label', 'field field-row batch-field batch-opt'); lab.append(el('span', '', f.label));
+        const sel = el('select'); for (const o of optsOf(f, s)) sel.append(Object.assign(el('option', '', f.suffix ? o + f.suffix : String(o)), { value: String(o) }));
+        sel.value = String(s[f.key]);
+        sel.onchange = () => {
+          D.settings[f.key] = typeof f.options[0] === 'number' ? Number(sel.value) : sel.value;
+          afterChange();
+        };
+        lab.append(sel); row.append(lab);
+      }
+      box.append(row);
+    }
+    // 视频类型 / 画面比例 / 视频时长 / 输出数量
+    const applyToSegs = (key, value) => {
+      for (const p of D.products) for (const g of p.segments) { g[key] = value; syncFlowMode(g); }
+      for (const g of D.redo || []) { g[key] = value; syncFlowMode(g); }
+    };
+    const paramRow = el('div', 'card field-row batch-params');
+    const batchSel = (label, key, options, labels) => {
+      const lab = el('label', 'field field-row batch-field');
+      lab.append(el('span', '', label));
+      const sel = el('select', 'param-select');
+      for (const o of options) sel.append(Object.assign(el('option', '', labels?.[o] || String(o)), { value: String(o) }));
+      sel.value = String(s[key] ?? options[0]);
+      sel.title = '批次默认值：改动会同步到已有片段，片段行里仍可逐个改';
+      sel.onchange = () => {
+        D.settings[key] = key === 'copies' ? Number(sel.value) : sel.value;
+        if (key !== 'copies') applyToSegs(key, sel.value);
+        renderBatchFields();
         afterChange();
       };
-      lab.append(sel); box.append(lab);
+      lab.append(sel);
+      return lab;
+    };
+    const footageField = plat().fields.find(f => f.key === 'footage');
+    const aspectField = plat().fields.find(f => f.key === 'aspect');
+    const durationField = plat().fields.find(f => f.key === 'duration');
+    if (footageField) paramRow.append(batchSel('视频类型', 'footage', optsOf(footageField, s), footageField.labels));
+    if (aspectField) paramRow.append(batchSel('画面比例', 'aspect', optsOf(aspectField, s),
+      Object.fromEntries(optsOf(aspectField, s).map(o => [o, `${aspectField.labels?.[o] || ''} ${o}`.trim()]))));
+    if (durationField) paramRow.append(batchSel('视频时长', 'duration', optsOf(durationField, s), durationField.labels));
+    paramRow.append(batchSel('输出数量', 'copies', [1, 2, 3, 4], { 1: 'x1', 2: 'x2', 3: 'x3', 4: 'x4' }));
+    // 项目策略 / 目标项目：后端未接线，禁用标注待接入
+    const projRow = el('div', 'field-row batch-params');
+    for (const [label, value] of [['项目策略', '复用已有项目（默认）'], ['目标项目', '首次自动新建项目']]) {
+      const lab = el('label', 'field field-row batch-field disabled-field');
+      lab.append(el('span', '', label));
+      const sel = el('select', 'param-select');
+      sel.append(Object.assign(el('option', '', value), { value }));
+      sel.disabled = true;
+      sel.title = '待接入：项目策略后端尚未接线，当前按默认方式新建/复用项目';
+      lab.append(sel, el('span', 'pending-tag', '待接入'));
+      projRow.append(lab);
     }
-    const lab = el('label', 'field batch-field'); lab.append(el('span', '', X.batchName)); lab.title = '也是下载文件夹的名字';
+    paramRow.append(projRow);
+    const lab = el('label', 'field field-row batch-field batch-name-field'); lab.append(el('span', '', X.batchName)); lab.title = '也是下载文件夹的名字';
     const inp = el('input'); inp.type = 'text'; inp.id = 'batch'; inp.value = D.batch; inp.oninput = () => { D.batch = inp.value; persist(); renderSummary(); };
-    lab.append(inp); box.append(lab);
+    lab.append(inp); paramRow.append(lab);
+    box.append(paramRow);
   }
 
   function renderSummary() {
     const t = totals(); problems = t.problems;
     const box = $('summary'); if (!box) return;
+    box.classList.add('preview-card');
     box.replaceChildren();
     box.append(el('h2', '', X.summaryTitle));
-    const rows = [[X.sumProducts, t.products], [X.sumSegs, t.segs - (t.redo || 0)], ...(t.redo ? [[X.sumRedo, t.redo]] : []), [X.sumVideos, t.videos], [X.sumPoints, t.unknown ? X.pointsUnknown(t.points) : t.points]];
-    const dl = el('dl', 'sum'); for (const [k, v] of rows) { dl.append(el('dt', '', k), el('dd', '', String(v))); } box.append(dl);
+    const rows = [[X.sumProducts, t.products], [X.sumSegs, t.segs - (t.redo || 0)], ...(t.redo ? [[X.sumRedo, t.redo]] : []), [X.sumVideos, `${t.videos} (x${copiesOf()})`], [X.sumPoints, t.unknown ? X.pointsUnknown(t.points) : `${t.points} (${t.points}点预估)`]];
+    const dl = el('dl', 'sum preview-rows'); for (const [k, v] of rows) { dl.append(el('dt', '', k), el('dd', '', String(v))); } box.append(dl);
     const accts = D.platform === 'dola'
       ? (Tk.data.dolaAccounts || []).filter(a => a.enabled && a.state === 'healthy' && !a.busy && Number(a.credits || 0) >= 2)
       : Object.values(Tk.data.accounts || {}).filter(Tk.accountUsable);
     const credits = D.platform === 'dola'
       ? accts.reduce((n, a) => n + Number(a.credits || 0), 0)
       : accts.reduce((n, a) => n + Tk.credit(a), 0);
+    const s0 = defaults();
+    const per = plat().cost ? plat().cost({ ...s0, duration: s0.duration, resolution: s0.resolution }) : null;
+    box.append(el('p', 'badge-model model-pill model-pill', `${s0.model || 'Flow'}${per != null ? ` · ${s0.duration}约 ${per} 点/条` : ''}`));
+    box.append(el('p', 'small muted', '目标项目：复用已有项目（默认）· 项目策略待接入'));
     const av = el('p', 'small muted', X.sumAccounts(accts.length, credits)); box.append(av);
     if (t.points > credits && accts.length) box.append(el('p', 'small warn', X.sumOver));
     if (!accts.length) box.append(el('p', 'small warn', X.sumNoAccount));
@@ -852,8 +953,8 @@
       if (problems.length > 8) ul.append(el('li', 'muted small', X.moreProblems(problems.length - 8)));
       box.append(ul);
     }
-    const sub = Tk.btn(X.submit, submit, 'primary wide'); sub.disabled = !t.segs; box.append(sub);
-    box.append(Tk.btn(X.clearAll, clearAll, 'wide'));
+    const sub = Tk.btn(D.platform === 'dola' ? X.submit : '提交 Flow 任务', submit, 'primary wide'); sub.disabled = !t.segs; box.append(sub);
+    box.append(Tk.btn('清空全部内容', clearAll, 'wide'));
   }
 
   function jump(key) {
@@ -1193,8 +1294,10 @@
   }
 
   async function init() {
-    $('pick-images').textContent = X.pickImages; $('pick-folder').textContent = X.pickFolder; $('new-product').textContent = X.newProduct;
-    $('import-file').textContent = X.importFile; $('paste-hint').textContent = X.importPh;
+    $('pick-images').textContent = X.pickImages; $('pick-folder').textContent = X.pickFolder; $('new-product').textContent = '+ 新建空任务';
+    $('import-file').textContent = X.importFile; $('paste-hint').textContent = '拖入图片或文件夹（1~4 张/片段，支持首尾帧或素材参考），也可粘贴表格（Ctrl+V）或点「导入表格文件」';
+    $('drop').classList.add('drop');
+    for (const bid of ['pick-images', 'pick-folder', 'new-product', 'import-file']) $(bid).classList.add('drop-btn');
     D = await Tk.draft.load(); if (!D.batch) D.batch = Tk.defaultBatch();
     if (D.platform === 'dola') { D.platform = 'flow'; Tk.store.set('createPlat', 'dola'); }
     if (D.platform === 'vids') { D.platform = 'flow'; Tk.store.set('createPlat', 'vids'); }

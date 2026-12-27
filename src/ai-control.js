@@ -1190,8 +1190,8 @@
       }
 
       const ver = (api && api.runtime && typeof api.runtime.getManifest === 'function')
-        ? (api.runtime.getManifest()?.version || '1.7.0.0')
-        : '1.7.0.0';
+        ? (api.runtime.getManifest()?.version || '1.7.0.1')
+        : '1.7.0.1';
 
       return {
         ok: true,
@@ -1232,7 +1232,7 @@
 
     async function handleGetAiDocs(isRemote = true) {
       const schema = await handleGetSchema({}, isRemote);
-      const ver = schema.version || '1.7.0.0';
+      const ver = schema.version || '1.7.0.1';
       const [multiSkill, mvSkill] = await Promise.all([
         readLiveSkillFile('h3-multi-skill.md'),
         readLiveSkillFile('h3-mv-skill.md')
